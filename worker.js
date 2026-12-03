@@ -404,8 +404,19 @@ const FOUFI_HORIZONS = ['hours', 'days', 'weeks', 'months', 'unstated'];
 const FOUFI_LEVEL_KINDS = ['support', 'resistance', 'target', 'invalidation'];
 const FOUFI_COINS = ['BTC', 'ETH', 'SOL', 'LINK', 'HYPE'];
 function normalizeFoufiEvidence(raw) {
-  const ts = (t) => typeof t === 'string' && /^(\d{1,2}:)?\d{1,2}:[0-5]\d$/.test(t.trim()) ? t.trim() : null;
-  const txt = (v, max) => typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null;
+  // mm:ss or h:mm:ss with every component range-checked (minutes and seconds 0-59, hours 0-23). The video duration is
+  // not known here (the RSS feed does not give it), so a timestamp after the end of the video cannot be rejected
+  // automatically; the WP2 human check covers that.
+  const ts = (t) => {
+    if (typeof t !== 'string') return null;
+    const m = t.trim().match(/^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})$/);
+    if (!m) return null;
+    const h = m[1] === undefined ? 0 : Number(m[1]), mi = Number(m[2]), se = Number(m[3]);
+    return h <= 23 && mi <= 59 && se <= 59 ? t.trim() : null;
+  };
+  // Quotes are evidence: never shortened. Text over the limit is rejected (counted in dropped), not truncated.
+  // Only surrounding whitespace is removed.
+  const txt = (v, max) => typeof v === 'string' && v.trim() && v.trim().length <= max ? v.trim() : null;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { version: FOUFI_EVIDENCE_VERSION, status: 'missing', quotes: [], horizon: 'unstated', horizon_quote: null, price_levels: [], dropped: { quotes: 0, price_levels: 0 } };
   }
@@ -422,8 +433,9 @@ function normalizeFoufiEvidence(raw) {
     if (price_levels.length >= 6) break;
     const coin = typeof l?.coin === 'string' ? l.coin.trim().toUpperCase() : null;
     const level = typeof l?.level === 'number' ? l.level : Number(l?.level);
-    if (!FOUFI_COINS.includes(coin) || !Number.isFinite(level) || level <= 0 || !FOUFI_LEVEL_KINDS.includes(l?.kind)) continue;
-    price_levels.push({ coin, level, kind: l.kind, t: ts(l?.t) });
+    const t = ts(l?.t);   // a level without a valid timestamp cannot be checked against the video: rejected
+    if (!FOUFI_COINS.includes(coin) || !Number.isFinite(level) || level <= 0 || !FOUFI_LEVEL_KINDS.includes(l?.kind) || !t) continue;
+    price_levels.push({ coin, level, kind: l.kind, t });
   }
   const horizon = FOUFI_HORIZONS.includes(raw.horizon) ? raw.horizon : 'unstated';
   return {
@@ -489,12 +501,12 @@ Major pending catalyst: [only if Foufi specifically names a significant STILL-PE
 This is deliberately NOT the same as macro/micro/tradfi above — a still-pending structural catalyst (something the whole market is waiting on, that hasn't resolved yet) is a different kind of thing than a same-day price driver, and deserves its own line so it isn't lost inside general macro commentary. Only ever name ONE such catalyst — the single most significant one he discusses, if any.
 
 Evidence (for later human verification against the video):
-- quotes: 1 to 3 short quotes in which Foufi states his BTC view or the main reason for it. Copy his exact French words as he speaks them: do not translate, do not paraphrase, do not correct his wording. Give the mm:ss timestamp (h:mm:ss for long videos) where each quote starts. If you cannot locate an exact quote with its time, return an empty quotes array. Never invent or reconstruct a quote.
+- quotes: 1 to 3 short quotes (at most 300 characters each) in which Foufi states his BTC view or the main reason for it. Copy his exact French words as he speaks them: do not translate, do not paraphrase, do not correct his wording. Give the mm:ss timestamp (h:mm:ss for long videos) where each quote starts. If you cannot locate an exact quote with its time, return an empty quotes array. Never invent or reconstruct a quote.
 - horizon: the time frame of his BTC view as he states it: "hours", "days", "weeks", "months", or "unstated" if he does not say. In horizon_quote, copy his exact French words that state it, or null.
-- price_levels: price levels he names explicitly (up to 6), each with the coin, the number, its kind ("support", "resistance", "target" or "invalidation") and the mm:ss where he says it. Empty array if he names none. Do not compute or infer levels he does not say.
+- price_levels: price levels he names explicitly (up to 6), each with the coin, the number, its kind ("support", "resistance", "target" or "invalidation") and the mm:ss where he says it. Leave out a level if you cannot give its time. Empty array if he names none. Do not compute or infer levels he does not say.
 
 On its own final line, nothing else on it:
-FOUFI_JSON: {"market_summary":"...","macro":{"lean":"bullish|bearish|neutral","text":"..."},"micro":{"lean":"bullish|bearish|neutral","text":"..."},"tradfi":{"lean":"bullish|bearish|neutral","text":"..."},"coins":{"BTC":{"score":-2,"note":"..."},"ETH":{"score":null,"note":"not addressed in this video"},"SOL":{"score":null,"note":"..."},"LINK":{"score":null,"note":"..."},"HYPE":{"score":null,"note":"..."}},"dominant_driver":"macro|tradfi|micro|none","secondary_driver":"macro|tradfi|micro|none","major_catalyst":{"name":"...or null","status":"...or null"},"evidence":{"quotes":[{"t":"mm:ss","fr":"exact French words","supports":"BTC"}],"horizon":"hours|days|weeks|months|unstated","horizon_quote":"exact French words or null","price_levels":[{"coin":"BTC","level":0,"kind":"support|resistance|target|invalidation","t":"mm:ss"}]}}`;
+FOUFI_JSON: {"market_summary":"...","macro":{"lean":"bullish|bearish|neutral","text":"..."},"micro":{"lean":"bullish|bearish|neutral","text":"..."},"tradfi":{"lean":"bullish|bearish|neutral","text":"..."},"coins":{"BTC":{"score":-2,"note":"..."},"ETH":{"score":null,"note":"not addressed in this video"},"SOL":{"score":null,"note":"..."},"LINK":{"score":null,"note":"..."},"HYPE":{"score":null,"note":"..."}},"dominant_driver":"macro|tradfi|micro|none","secondary_driver":"macro|tradfi|micro|none","major_catalyst":{"name":"...or null","status":"...or null"},"evidence":{"quotes":[{"t":"12:34","fr":"exact French words","supports":"BTC"}],"horizon":"hours|days|weeks|months|unstated","horizon_quote":"exact French words or null","price_levels":[{"coin":"BTC","level":90000,"kind":"support|resistance|target|invalidation","t":"12:34"}]}}`;
 
       const geminiRes = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent`,
