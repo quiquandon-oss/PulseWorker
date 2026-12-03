@@ -394,6 +394,46 @@ function classifyFoufiVideo(publishedIso) {
 // throws past this function; errors come back as { ok:false, error } so
 // callers (an HTTP response vs. a cron's ctx.waitUntil) can each handle them
 // appropriately rather than this function assuming which one is calling.
+// QUI-16 WP1 (owner-approved 2026-12-03): normalise the evidence block that Gemini returns with each Foufi summary.
+// Pure function (unit-tested). Keeps only well-formed entries; never fabricates. status:
+//   ok              at least one quote with a valid timestamp and non-empty French text
+//   missing         Gemini returned no evidence object
+//   no_valid_quote  evidence present but no usable quote (GLM must treat the digest as unverifiable)
+const FOUFI_EVIDENCE_VERSION = 'foufi-evidence-1';
+const FOUFI_HORIZONS = ['hours', 'days', 'weeks', 'months', 'unstated'];
+const FOUFI_LEVEL_KINDS = ['support', 'resistance', 'target', 'invalidation'];
+const FOUFI_COINS = ['BTC', 'ETH', 'SOL', 'LINK', 'HYPE'];
+function normalizeFoufiEvidence(raw) {
+  const ts = (t) => typeof t === 'string' && /^(\d{1,2}:)?\d{1,2}:[0-5]\d$/.test(t.trim()) ? t.trim() : null;
+  const txt = (v, max) => typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { version: FOUFI_EVIDENCE_VERSION, status: 'missing', quotes: [], horizon: 'unstated', horizon_quote: null, price_levels: [], dropped: { quotes: 0, price_levels: 0 } };
+  }
+  const rq = Array.isArray(raw.quotes) ? raw.quotes : [];
+  const quotes = [];
+  for (const q of rq) {
+    if (quotes.length >= 3) break;
+    const t = ts(q?.t), fr = txt(q?.fr, 300);
+    if (t && fr) quotes.push({ t, fr, supports: txt(q?.supports, 40) });
+  }
+  const rl = Array.isArray(raw.price_levels) ? raw.price_levels : [];
+  const price_levels = [];
+  for (const l of rl) {
+    if (price_levels.length >= 6) break;
+    const coin = typeof l?.coin === 'string' ? l.coin.trim().toUpperCase() : null;
+    const level = typeof l?.level === 'number' ? l.level : Number(l?.level);
+    if (!FOUFI_COINS.includes(coin) || !Number.isFinite(level) || level <= 0 || !FOUFI_LEVEL_KINDS.includes(l?.kind)) continue;
+    price_levels.push({ coin, level, kind: l.kind, t: ts(l?.t) });
+  }
+  const horizon = FOUFI_HORIZONS.includes(raw.horizon) ? raw.horizon : 'unstated';
+  return {
+    version: FOUFI_EVIDENCE_VERSION,
+    status: quotes.length ? 'ok' : 'no_valid_quote',
+    quotes, horizon, horizon_quote: txt(raw.horizon_quote, 300), price_levels,
+    dropped: { quotes: rq.length - quotes.length, price_levels: rl.length - price_levels.length },
+  };
+}
+
 async function checkFoufiDigest(env, { force = false, videoOverride = null, videoObj = null } = {}) {
   if (!env.GEMINI_API_KEY) return { ok: false, error: 'GEMINI_API_KEY not configured on this Worker' };
   try {
@@ -448,8 +488,13 @@ Major pending catalyst: [only if Foufi specifically names a significant STILL-PE
 
 This is deliberately NOT the same as macro/micro/tradfi above — a still-pending structural catalyst (something the whole market is waiting on, that hasn't resolved yet) is a different kind of thing than a same-day price driver, and deserves its own line so it isn't lost inside general macro commentary. Only ever name ONE such catalyst — the single most significant one he discusses, if any.
 
+Evidence (for later human verification against the video):
+- quotes: 1 to 3 short quotes in which Foufi states his BTC view or the main reason for it. Copy his exact French words as he speaks them: do not translate, do not paraphrase, do not correct his wording. Give the mm:ss timestamp (h:mm:ss for long videos) where each quote starts. If you cannot locate an exact quote with its time, return an empty quotes array. Never invent or reconstruct a quote.
+- horizon: the time frame of his BTC view as he states it: "hours", "days", "weeks", "months", or "unstated" if he does not say. In horizon_quote, copy his exact French words that state it, or null.
+- price_levels: price levels he names explicitly (up to 6), each with the coin, the number, its kind ("support", "resistance", "target" or "invalidation") and the mm:ss where he says it. Empty array if he names none. Do not compute or infer levels he does not say.
+
 On its own final line, nothing else on it:
-FOUFI_JSON: {"market_summary":"...","macro":{"lean":"bullish|bearish|neutral","text":"..."},"micro":{"lean":"bullish|bearish|neutral","text":"..."},"tradfi":{"lean":"bullish|bearish|neutral","text":"..."},"coins":{"BTC":{"score":-2,"note":"..."},"ETH":{"score":null,"note":"not addressed in this video"},"SOL":{"score":null,"note":"..."},"LINK":{"score":null,"note":"..."},"HYPE":{"score":null,"note":"..."}},"dominant_driver":"macro|tradfi|micro|none","secondary_driver":"macro|tradfi|micro|none","major_catalyst":{"name":"...or null","status":"...or null"}}`;
+FOUFI_JSON: {"market_summary":"...","macro":{"lean":"bullish|bearish|neutral","text":"..."},"micro":{"lean":"bullish|bearish|neutral","text":"..."},"tradfi":{"lean":"bullish|bearish|neutral","text":"..."},"coins":{"BTC":{"score":-2,"note":"..."},"ETH":{"score":null,"note":"not addressed in this video"},"SOL":{"score":null,"note":"..."},"LINK":{"score":null,"note":"..."},"HYPE":{"score":null,"note":"..."}},"dominant_driver":"macro|tradfi|micro|none","secondary_driver":"macro|tradfi|micro|none","major_catalyst":{"name":"...or null","status":"...or null"},"evidence":{"quotes":[{"t":"mm:ss","fr":"exact French words","supports":"BTC"}],"horizon":"hours|days|weeks|months|unstated","horizon_quote":"exact French words or null","price_levels":[{"coin":"BTC","level":0,"kind":"support|resistance|target|invalidation","t":"mm:ss"}]}}`;
 
       const geminiRes = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent`,
@@ -476,7 +521,12 @@ FOUFI_JSON: {"market_summary":"...","macro":{"lean":"bullish|bearish|neutral","t
       rawText = text.trim();
       const match = rawText.match(/FOUFI_JSON:\s*(\{[\s\S]*\})\s*$/);
       if (match) {
-        try { summaryJson = JSON.parse(match[1]); }
+        try {
+          summaryJson = JSON.parse(match[1]);
+          // QUI-16 WP1: normalised, verifiable evidence (quotes with timestamps, horizon, price levels). Additive inside
+          // summary_json; it never changes transcript_status, so existing readers are unaffected.
+          if (summaryJson && typeof summaryJson === 'object' && !Array.isArray(summaryJson)) summaryJson.evidence = normalizeFoufiEvidence(summaryJson.evidence);
+        }
         catch (e) { summaryJson = { raw: rawText, parseError: e.message }; }
       } else {
         summaryJson = { raw: rawText };
