@@ -1275,12 +1275,14 @@ async function getRiskRegimeReading(env, now = Date.now(), historyHours = 0) {
 // that arrived after it was made (out of sample) against the unchanged
 // default weights. The defaults below mirror CryptoPulse/index.html
 // COMPOSITE_SOURCES_DEFAULTS at the version named here.
-const SENTIMENT_DEFAULT_WEIGHTS_VERSION = '2026-10-12-riskregime';
+const SENTIMENT_DEFAULT_WEIGHTS_VERSION = '2026-12-17-btc-30d-reweight';
 const SENTIMENT_DEFAULT_WEIGHTS = {
-  fng: [14, 1.0], funding: [15, 1.0], longshort: [10, 0.5], global: [6, 1.0], cryptonews: [15, 0.7], macrogeo: [8, 0.7],
-  geopolitics: [10, 0.6], regulatory: [12, 0.6], sosovalue: [15, 0.7], onchain: [8, 0.5], oil: [6, 0.6], yield10y: [5, 0.6],
-  usd: [8, 0.6], nasdaq: [6, 0.7], sp500: [6, 0.7], ninemag: [8, 0.6], foufi: [6, 0.4], etfflows: [10, 0.8],
-  hypefunding: [4, 0.4], gold: [5, 0.5], strc: [5, 0.35], hloi: [4, 0.3], riskregime: [4, 0.3],
+  fng: [13.48651349, 1.0], funding: [15.58441558, 1.0], longshort: [8.3916084, 0.5], global: [6, 1.0],
+  cryptonews: [10.27543884, 0.7], macrogeo: [7.70657913, 0.7], geopolitics: [6.32700633, 0.6],
+  regulatory: [7.15950717, 0.6], sosovalue: [16.26944484, 0.7], onchain: [8.3916084, 0.5], oil: [2.83050283, 0.6],
+  yield10y: [4.66200467, 0.6], usd: [6.4935065, 0.6], nasdaq: [5.28043386, 0.7], sp500: [4.995005, 0.7],
+  ninemag: [4.4955045, 0.6], foufi: [6, 0.4], etfflows: [10.86413586, 0.8], hypefunding: [2.997003, 0.4],
+  gold: [2.7972028, 0.5], strc: [2.56885971, 0.35], hloi: [4, 0.3], riskregime: [4, 0.3],
 };
 const WEIGHT_ADAPT_POLICY = {
   mode: 'shadow', minFactor: 0.5, maxFactor: 1.5, maxStepPct: 10, maxSharePct: 20,
@@ -1359,8 +1361,11 @@ function proposeWeights(samples, current, defaults = SENTIMENT_DEFAULT_WEIGHTS, 
     if (delta == null || Math.abs(delta) < policy.minDeltaPts) { evidence[id] = { ...e, decision: 'no_change' }; continue; }
     const step = Math.sign(delta) * Math.min(policy.maxStepPct, Math.abs(delta)) / 100;
     const [dw] = defaults[id];
-    const target = Math.min(dw * policy.maxFactor, Math.max(dw * policy.minFactor, current[id][0] * (1 + step)));
-    next[id][0] = Math.round(target * 100) / 100;
+    // Rounding to 2 decimals goes toward the current weight and the bounds round inward, so with fractional
+    // defaults the result still never exceeds maxStepPct nor leaves [min,max]xdefault.
+    const raw = current[id][0] * (1 + step) * 100;
+    const lo = Math.ceil(dw * policy.minFactor * 100) / 100, hi = Math.floor(dw * policy.maxFactor * 100) / 100;
+    next[id][0] = Math.min(hi, Math.max(lo, (step > 0 ? Math.floor(raw) : Math.ceil(raw)) / 100));
     evidence[id] = { ...e, decision: next[id][0] === current[id][0] ? 'at_bound' : (step > 0 ? 'increase' : 'decrease') };
   }
   // Concentration cap: scale any source above maxSharePct back down (bounded below by minFactor).
@@ -1368,7 +1373,7 @@ function proposeWeights(samples, current, defaults = SENTIMENT_DEFAULT_WEIGHTS, 
     const shares = effectiveShares(next); let capped = false;
     for (const [id, sh] of Object.entries(shares)) {
       if (sh > policy.maxSharePct) {
-        const floor = defaults[id][0] * policy.minFactor;
+        const floor = Math.ceil(defaults[id][0] * policy.minFactor * 100) / 100;
         next[id][0] = Math.max(floor, Math.round(next[id][0] * (policy.maxSharePct / sh) * 100) / 100);
         evidence[id] = { ...(evidence[id] || {}), decision: 'capped_share' }; capped = true;
       }
