@@ -209,8 +209,8 @@ describe('storage, idempotency, staleness and history', () => {
 });
 
 describe('composite defaults mirror', () => {
-  it('riskregime is in the shadow-adaptation defaults at 4 x 0.3 and the version is bumped', () => {
+  it('riskregime stays in the shadow-adaptation defaults at 4 x 0.3 under the QUI-48 version', () => {
     expect(SRC).toMatch(/riskregime: \[4, 0\.3\]/);
-    expect(SRC).toMatch(/SENTIMENT_DEFAULT_WEIGHTS_VERSION = '2026-10-12-riskregime'/);
+    expect(SRC).toMatch(/SENTIMENT_DEFAULT_WEIGHTS_VERSION = '2026-12-17-btc-30d-reweight'/);
   });
 });
