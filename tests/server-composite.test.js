@@ -153,6 +153,31 @@ describe('scomp-v1 collection', () => {
     expect(c.observations.find((o) => o.source_id === 'global')).toMatchObject({ status: 'ok', attempts: 1 });
   });
 
+  it('uses the optional CoinGecko Demo key without exposing it and does not retry rate limits', async () => {
+    const S = load(stubs);
+    const secret = 'test-demo-key-never-log';
+    let init = null, calls = 0;
+    const f = net({ 'https://api.coingecko.com/api/v3/global': (u, i) => {
+      init = i; calls++;
+      return json({ status: { error_code: 429, error_message: 'rate limit' } }, 429);
+    } });
+    const c = await S.collectServerSources(fakeEnv(freshDb(), { COINGECKO_DEMO_API_KEY: secret }), { now: NOW, fetchImpl: f, sleep: noSleep });
+    const observation = c.observations.find((o) => o.source_id === 'global');
+    expect(init.headers['x-cg-demo-api-key']).toBe(secret);
+    expect(calls).toBe(1);
+    expect(observation).toMatchObject({ status: 'error', score: null, error: 'HTTP 429', attempts: 1 });
+    expect(JSON.stringify(observation)).not.toContain(secret);
+  });
+
+  it('rejects a successful CoinGecko response with a missing global metric', async () => {
+    const S = load(stubs);
+    const f = net({ 'https://api.coingecko.com/api/v3/global': () => json({ data: { updated_at: Math.floor(NOW / 1000) } }) });
+    const c = await S.collectServerSources(fakeEnv(freshDb()), { now: NOW, fetchImpl: f, sleep: noSleep });
+    expect(c.observations.find((o) => o.source_id === 'global')).toMatchObject({
+      status: 'error', score: null, error: 'CoinGecko global: invalid response schema (market_cap_change_percentage_24h_usd missing)',
+    });
+  });
+
   it('a 403 from CoinGecko global is recorded as an error, not retried, never scored', async () => {
     const S = load(stubs);
     const f = net({ 'https://api.coingecko.com/api/v3/global': () => json({ status: { error_code: 403 } }, 403) });
