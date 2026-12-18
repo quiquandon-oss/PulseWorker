@@ -1899,9 +1899,23 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
       return { fng: { score: v, observed_at: ts }, __attempts: res.attempts };
     }),
     run(['global'], async () => {
-      const res = await scompFetch('https://api.coingecko.com/api/v3/global', { headers: { accept: 'application/json', 'User-Agent': SCOMP_YAHOO_UA } }, opts);
+      // Prefer an owner-provisioned CoinGecko Demo API key. The keyless public
+      // tier is shared by all Cloudflare egress users and can return 403/429
+      // even at an hourly cadence; a Demo key provides a stable per-account
+      // quota. Never log or persist the secret.
+      const headers = { accept: 'application/json', 'User-Agent': SCOMP_YAHOO_UA };
+      if (typeof env.COINGECKO_DEMO_API_KEY === 'string' && env.COINGECKO_DEMO_API_KEY.trim()) {
+        headers['x-cg-demo-api-key'] = env.COINGECKO_DEMO_API_KEY.trim();
+      }
+      // Do not immediately retry a 429: it consumes another request and can
+      // extend the provider's shared-IP throttle. Other sources keep the
+      // collector's normal retry policy.
+      const res = await scompFetch('https://api.coingecko.com/api/v3/global', { headers }, { ...opts, retries: 0 });
       const j = await res.json();
-      const ts = Number.isFinite(j?.data?.updated_at) ? j.data.updated_at * 1000 : null;
+      if (!j?.data || typeof j.data.market_cap_change_percentage_24h_usd !== 'number') {
+        throw new Error('CoinGecko global: invalid response schema (market_cap_change_percentage_24h_usd missing)');
+      }
+      const ts = Number.isFinite(j.data.updated_at) ? j.data.updated_at * 1000 : null;
       if (ts != null && now - ts > SCOMP_SOURCE_REGISTRY.global.maxAgeMs) return { global: { status: 'stale', observed_at: ts, error: 'CoinGecko global not updated for > 2 h' }, __attempts: res.attempts };
       return { global: { score: scompScorers.global(j), observed_at: ts ?? now }, __attempts: res.attempts };
     }),
