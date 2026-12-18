@@ -104,3 +104,33 @@ describe('parseSoSoValueEtfSummary — provider contract and data integrity', ()
     expect(data).toEqual(original);
   });
 });
+
+describe('scoreLegacyBtcEtfFlow — historical V1 scoring parity', () => {
+  const summary = (symbol, flow) => ({
+    symbol,
+    currency: 'USD',
+    metric: 'daily_total_net_inflow',
+    latest_net_inflow_usd: flow,
+  });
+
+  it('maps zero flow to neutral 50', () => {
+    expect(scoreLegacyBtcEtfFlow(summary('BTC', 0))).toBe(50);
+  });
+
+  it('maps positive BTC net inflow above neutral', () => {
+    expect(scoreLegacyBtcEtfFlow(summary('BTC', 100_000_000))).toBe(88);
+  });
+
+  it('maps negative BTC net outflow below neutral', () => {
+    expect(scoreLegacyBtcEtfFlow(summary('BTC', -100_000_000))).toBe(12);
+  });
+
+  it('rejects non-BTC symbols so display-only ETH/SOL/LINK data cannot enter this score', () => {
+    expectCode(() => scoreLegacyBtcEtfFlow(summary('ETH', 100_000_000)), 'INVALID_SCORE_INPUT');
+  });
+
+  it('rejects invalid or non-finite score inputs', () => {
+    expectCode(() => scoreLegacyBtcEtfFlow(summary('BTC', NaN)), 'INVALID_SCORE_INPUT');
+    expectCode(() => scoreLegacyBtcEtfFlow(null), 'INVALID_SCORE_INPUT');
+  });
+});
