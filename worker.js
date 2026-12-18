@@ -1670,7 +1670,7 @@ const SCOMP_SOURCE_REGISTRY = {
   oil:         { owner: 'Hyperliquid xyz dex', endpoint: 'POST api.hyperliquid.xyz/info metaAndAssetCtxs dex=xyz (xyz:BRENTOIL)', cadence: 'live', timestamp: 'fetch time; value is mark vs prevDayPx (24 h)', auth: 'none', limits: '', status: 'implemented' },
   usd:         { owner: 'Hyperliquid xyz dex', endpoint: 'same call (xyz:EUR)', cadence: 'live', timestamp: 'fetch time; mark vs prevDayPx', auth: 'none', limits: '', status: 'implemented' },
   gold:        { owner: 'Hyperliquid xyz dex', endpoint: 'same call (xyz:GOLD)', cadence: 'live', timestamp: 'fetch time; mark vs prevDayPx', auth: 'none', limits: 'competing-haven inversion needs nasdaq/sp500 this cycle; without them it is not inverted (same as the browser when FRED fails)', status: 'implemented' },
-  global:      { owner: 'CoinGecko', endpoint: 'GET api.coingecko.com/api/v3/global (keyless)', cadence: '~minutes', timestamp: 'publisher (data.updated_at)', auth: 'none (keyless public tier)', limits: 'public tier ~5-30 calls/min; hourly is far below', maxAgeMs: 2 * SCOMP_H, status: 'implemented' },
+  global:      { owner: 'CoinGecko', endpoint: 'GET api.coingecko.com/api/v3/global', cadence: '~minutes', timestamp: 'publisher (data.updated_at)', auth: 'optional COINGECKO_DEMO_API_KEY secret (x-cg-demo-api-key); keyless fallback is best-effort', limits: 'Demo plan: 100 calls/min and 10,000 calls/month; hourly collection uses ~720 calls/month; no immediate retry on 429', maxAgeMs: 2 * SCOMP_H, status: 'implemented' },
   onchain:     { owner: 'mempool.space', endpoint: 'GET mempool.space/api/v1/difficulty-adjustment', cadence: 'per block', timestamp: 'fetch time', auth: 'none', limits: 'public API, fair use', status: 'implemented' },
   cryptonews:  { owner: 'CoinTelegraph RSS', endpoint: 'https://cointelegraph.com/rss', cadence: 'continuous', timestamp: 'fetch time (latest 15 items)', auth: 'none', limits: 'RSS syndication feed', status: 'implemented' },
   macrogeo:    { owner: 'Investing.com RSS', endpoint: 'https://www.investing.com/rss/news_14.rss', cadence: 'continuous', timestamp: 'fetch time', auth: 'none', limits: 'RSS feed; terms of use should be confirmed by the owner for automated polling', status: 'implemented' },
@@ -1899,9 +1899,23 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
       return { fng: { score: v, observed_at: ts }, __attempts: res.attempts };
     }),
     run(['global'], async () => {
-      const res = await scompFetch('https://api.coingecko.com/api/v3/global', { headers: { accept: 'application/json', 'User-Agent': SCOMP_YAHOO_UA } }, opts);
+      // Prefer an owner-provisioned CoinGecko Demo API key. The keyless public
+      // tier is shared by all Cloudflare egress users and can return 403/429
+      // even at an hourly cadence; a Demo key provides a stable per-account
+      // quota. Never log or persist the secret.
+      const headers = { accept: 'application/json', 'User-Agent': SCOMP_YAHOO_UA };
+      if (typeof env.COINGECKO_DEMO_API_KEY === 'string' && env.COINGECKO_DEMO_API_KEY.trim()) {
+        headers['x-cg-demo-api-key'] = env.COINGECKO_DEMO_API_KEY.trim();
+      }
+      // Do not immediately retry a 429: it consumes another request and can
+      // extend the provider's shared-IP throttle. Other sources keep the
+      // collector's normal retry policy.
+      const res = await scompFetch('https://api.coingecko.com/api/v3/global', { headers }, { ...opts, retries: 0 });
       const j = await res.json();
-      const ts = Number.isFinite(j?.data?.updated_at) ? j.data.updated_at * 1000 : null;
+      if (!j?.data || typeof j.data.market_cap_change_percentage_24h_usd !== 'number') {
+        throw new Error('CoinGecko global: invalid response schema (market_cap_change_percentage_24h_usd missing)');
+      }
+      const ts = Number.isFinite(j.data.updated_at) ? j.data.updated_at * 1000 : null;
       if (ts != null && now - ts > SCOMP_SOURCE_REGISTRY.global.maxAgeMs) return { global: { status: 'stale', observed_at: ts, error: 'CoinGecko global not updated for > 2 h' }, __attempts: res.attempts };
       return { global: { score: scompScorers.global(j), observed_at: ts ?? now }, __attempts: res.attempts };
     }),

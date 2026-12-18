@@ -18,7 +18,7 @@
 | cryptonews, macrogeo, geopolitics, regulatory | 15, 8, 10, 12 | **yes** (the RSS feeds `/news-proxy` fetches) | **Evidenced (indirect):** the page gets these through this Worker's `/news-proxy`, and all four appear in 206 / 206 readings. |
 | ninemag, strc | 8, 5 | **yes** (the Yahoo chart call `/stock-proxy` and `/strc-proxy` make) | **Evidenced (indirect):** through those routes, 206 / 206 readings. |
 | hloi, riskregime, foufi | 4, 4, 6 | **yes** (this Worker's own tables) | Internal. |
-| fng, global, onchain | 14, 6, 8 | **yes** (alternative.me, keyless CoinGecko, mempool.space) | **Not demonstrated:** the page calls these hosts directly, not through the Worker, and the sandbox blocks them. CoinGecko answered only 124 / 206 times even from the browser (rate limits). |
+| fng, global, onchain | 14, 6, 8 | **yes** (alternative.me, CoinGecko, mempool.space) | **Not demonstrated:** the page calls these hosts directly, not through the Worker, and the sandbox blocks them. CoinGecko answered only 124 / 206 times even from the browser (rate limits). The collector supports an optional Demo API key to avoid reliance on shared keyless egress. |
 | yield10y, nasdaq, sp500 | 5, 6, 6 | only with the `FRED_API_KEY` secret | FRED is reached through `/macro-proxy` (202–204 / 206). Server-side collection needs the secret. |
 | sosovalue | 15 | only with the `SOSO_API_KEY` secret | Not demonstrated from Cloudflare (the page calls it directly). |
 | etfflows | 10 | **not ported** | Depends on the browser ETF panel logic. |
@@ -34,6 +34,12 @@
 `research/evaluations/pev1-inputs`). Where a reading contains a source, the page obtained it through this Worker's
 proxy at that time. That is indirect evidence that Cloudflare reaches the upstream, not a test of the collector
 itself.
+
+## CoinGecko global reliability (QUI-50)
+
+The global collector now supports the optional Worker secret `COINGECKO_DEMO_API_KEY`, sent only as the `x-cg-demo-api-key` request header. If the secret is absent, the existing keyless public request remains as a best-effort fallback; no secret is created by this change.
+
+CoinGecko's current Demo plan documents a 100 requests/minute rate limit and 10,000 calls/month. One hourly global request is approximately 720 calls/month, below that monthly allowance. A 429 is recorded as an error without an immediate retry. A successful HTTP response with a missing global-market metric is also recorded as an error, never as a score. The credential must be provisioned by the owner before keyed reliability can be verified in the target Worker environment.
 
 ## Behaviour
 
