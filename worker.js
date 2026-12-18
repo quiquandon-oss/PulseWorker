@@ -1839,6 +1839,7 @@ function scompParseFredObservations(payload) {
     if (row?.value === '.') continue; // FRED's documented missing-value marker
     if (typeof row?.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(row.date)) throw new Error('FRED: invalid observation date');
     const ts = Date.parse(row.date + 'T00:00:00Z');
+    if (typeof row.value !== 'string' || row.value.trim() === '') throw new Error('FRED: non-numeric observation value');
     const value = Number(row.value);
     if (!Number.isFinite(ts) || new Date(ts).toISOString().slice(0, 10) !== row.date) throw new Error('FRED: invalid observation date');
     if (!Number.isFinite(value)) throw new Error('FRED: non-numeric observation value');
