@@ -466,7 +466,7 @@ describe('FRED macro source validation', () => {
   it('rejects FRED HTTP-200 API error payloads and malformed values', async () => {
     const S = load(stubs), db = freshDb();
     const badNet = net({
-      'https://api.stlouisfed.org/fred/series/observations?series_id=DGS10&api_key=' + encodeURIComponent(key) + '&file_type=json&sort_order=desc&limit=5': () => json({ error_message: 'Bad API key' }),
+      ['https://api.stlouisfed.org/fred/series/observations?series_id=DGS10&api_key=' + encodeURIComponent(key) + '&file_type=json&sort_order=desc&limit=5']: () => json({ error_message: 'Bad API key' }),
     });
     const c = await S.collectServerSources(fakeEnv(db, { FRED_API_KEY: key }), { now: NOW, fetchImpl: badNet, sleep: noSleep });
     const by = Object.fromEntries(c.observations.map(x => [x.source_id, x]));
@@ -476,7 +476,7 @@ describe('FRED macro source validation', () => {
   it('marks a valid but over-age publisher observation stale', async () => {
     const S = load(stubs), db = freshDb();
     const staleNet = net({
-      'https://api.stlouisfed.org/fred/series/observations?series_id=DGS10&api_key=' + encodeURIComponent(key) + '&file_type=json&sort_order=desc&limit=5': () => json({ observations: [
+      ['https://api.stlouisfed.org/fred/series/observations?series_id=DGS10&api_key=' + encodeURIComponent(key) + '&file_type=json&sort_order=desc&limit=5']: () => json({ observations: [
         { date: '2026-10-20', value: '4.1' }, { date: '2026-10-19', value: '4.2' },
       ] }),
     });
