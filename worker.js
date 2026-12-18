@@ -1837,7 +1837,7 @@ function scompParseFredObservations(payload) {
   const byDate = new Map();
   for (const row of payload.observations) {
     if (row?.value === '.') continue; // FRED's documented missing-value marker
-    if (typeof row?.date !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}$/.test(row.date)) throw new Error('FRED: invalid observation date');
+    if (typeof row?.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(row.date)) throw new Error('FRED: invalid observation date');
     const ts = Date.parse(row.date + 'T00:00:00Z');
     const value = Number(row.value);
     if (!Number.isFinite(ts) || new Date(ts).toISOString().slice(0, 10) !== row.date) throw new Error('FRED: invalid observation date');
