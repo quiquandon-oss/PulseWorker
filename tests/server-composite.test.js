@@ -18,7 +18,7 @@ function load(stubs = {}) {
     constLine('V1_COMPOSITE_FORMULA'), objConst('SENTIMENT_DEFAULT_WEIGHTS'), constLine('SENTIMENT_DEFAULT_WEIGHTS_VERSION'),
     extractFunctions('parseRssTitles', 'stripHtml', 'recomputeComposite'),
     between('// ═══ Server-side V1 sentiment collection', 'export default {'),
-    'return { collectServerSources, buildServerComposite, runServerComposite, getServerCompositeStatus, getServerCompositeReadings, evaluateCollectionAcceptance, getServerCompositeAcceptance, SCOMP_ACCEPTANCE, scompScoreHeadline, scompScoreHeadlineBatch, scompScorers, scompFetch, SCOMP_SENT_LEXICON, SCOMP_SOURCE_REGISTRY, SENTIMENT_DEFAULT_WEIGHTS };',
+    'return { collectServerSources, buildServerComposite, runServerComposite, getServerCompositeStatus, getServerCompositeReadings, evaluateCollectionAcceptance, getServerCompositeAcceptance, SCOMP_ACCEPTANCE, scompScoreHeadline, scompScoreHeadlineBatch, scompScorers, scompFetch, scompParseFredObservations, SCOMP_SENT_LEXICON, SCOMP_SOURCE_REGISTRY, SENTIMENT_DEFAULT_WEIGHTS };',
   ].join('\n\n');
   const names = Object.keys(stubs);
   return new Function(...names, body)(...names.map((n) => stubs[n]));
@@ -430,5 +430,66 @@ describe('collection acceptance criteria (scomp-acceptance-v1)', () => {
     expect(r.sources.riskregime.by_status).toEqual({ error: 26 });              // stubbed INSUFFICIENT_DATA: visible
     const missing = await S.getServerCompositeAcceptance(fakeEnv(new DatabaseSync(':memory:')), NOW, 24);
     expect(missing.error).toMatch(/apply db\/migrations\/0002/);
+  });
+});
+
+
+describe('FRED macro source validation', () => {
+  const key = 'test-fred-key-never-log';
+  const fredPayload = (series) => ({ observations: [
+    { date: '2026-10-30', value: series === 'DGS10' ? '4.10' : '24000.5' },
+    { date: '2026-10-29', value: series === 'DGS10' ? '4.20' : '23900.0' },
+    { date: '2026-10-28', value: '.' },
+  ] });
+  it('collects DGS10, NASDAQCOM and SP500 with publisher observation dates', async () => {
+    const S = load(stubs), db = freshDb(), fetchImpl = net();
+    const c = await S.collectServerSources(fakeEnv(db, { FRED_API_KEY: key }), { now: NOW, fetchImpl, sleep: noSleep });
+    const by = Object.fromEntries(c.observations.map(x => [x.source_id, x]));
+    for (const id of ['yield10y', 'nasdaq', 'sp500']) {
+      expect(by[id].status).toBe('ok');
+      expect(by[id].score).toBeGreaterThanOrEqual(0);
+      expect(by[id].score).toBeLessThanOrEqual(100);
+      expect(by[id].observed_at).toBe(Date.UTC(2026, 9, 30));
+    }
+    const fredCalls = fetchImpl.calls.filter(x => x.includes('api.stlouisfed.org'));
+    expect(fredCalls).toHaveLength(3);
+    expect(fredCalls.every(x => x.includes('api_key=' + encodeURIComponent(key)))).toBe(true);
+  });
+  it('keeps missing credentials unavailable for all three streams', async () => {
+    const S = load(stubs), db = freshDb();
+    const c = await S.collectServerSources(fakeEnv(db), { now: NOW, fetchImpl: net(), sleep: noSleep });
+    const by = Object.fromEntries(c.observations.map(x => [x.source_id, x]));
+    for (const id of ['yield10y', 'nasdaq', 'sp500']) {
+      expect(by[id]).toMatchObject({ status: 'unavailable', error: 'requires FRED_API_KEY secret on the Worker' });
+    }
+  });
+  it('rejects FRED HTTP-200 API error payloads and malformed values', async () => {
+    const S = load(stubs), db = freshDb();
+    const badNet = net({
+      'https://api.stlouisfed.org/fred/series/observations?series_id=DGS10&api_key=' + encodeURIComponent(key) + '&file_type=json&sort_order=desc&limit=5': () => json({ error_message: 'Bad API key' }),
+    });
+    const c = await S.collectServerSources(fakeEnv(db, { FRED_API_KEY: key }), { now: NOW, fetchImpl: badNet, sleep: noSleep });
+    const by = Object.fromEntries(c.observations.map(x => [x.source_id, x]));
+    expect(by.yield10y.status).toBe('error');
+    expect(by.yield10y.error).toContain('FRED API error');
+  });
+  it('marks a valid but over-age publisher observation stale', async () => {
+    const S = load(stubs), db = freshDb();
+    const staleNet = net({
+      'https://api.stlouisfed.org/fred/series/observations?series_id=DGS10&api_key=' + encodeURIComponent(key) + '&file_type=json&sort_order=desc&limit=5': () => json({ observations: [
+        { date: '2026-10-20', value: '4.1' }, { date: '2026-10-19', value: '4.2' },
+      ] }),
+    });
+    const c = await S.collectServerSources(fakeEnv(db, { FRED_API_KEY: key }), { now: NOW, fetchImpl: staleNet, sleep: noSleep });
+    const by = Object.fromEntries(c.observations.map(x => [x.source_id, x]));
+    expect(by.yield10y).toMatchObject({ status: 'stale', error: 'FRED latest observation is older than 5 calendar days' });
+  });
+  it('sorts observations by publisher date, drops only FRED missing markers, and rejects malformed rows', () => {
+    const S = load(stubs);
+    expect(S.scompParseFredObservations({ observations: [
+      { date: '2026-10-29', value: '4.2' }, { date: '2026-10-30', value: '4.1' }, { date: '2026-10-28', value: '.' },
+    ] })).toEqual([{ date: '2026-10-30', value: '4.1' }, { date: '2026-10-29', value: '4.2' }]);
+    expect(() => S.scompParseFredObservations({ observations: [{ date: '2026-10-30', value: 'N/A' }] })).toThrow(/non-numeric/);
+    expect(() => S.scompParseFredObservations({ error_message: 'invalid key' })).toThrow(/FRED API error/);
   });
 });
