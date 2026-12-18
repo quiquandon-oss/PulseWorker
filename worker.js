@@ -1827,6 +1827,25 @@ async function scompYahooQuote(sym, opts) {
     observedAt: Number.isFinite(meta.regularMarketTime) ? meta.regularMarketTime * 1000 : null, attempts: res.attempts };
 }
 const SCOMP_FRED = { yield10y: { series: 'DGS10', scale: 1.2, invert: true }, nasdaq: { series: 'NASDAQCOM', scale: 2, invert: false }, sp500: { series: 'SP500', scale: 2, invert: false } };
+
+// FRED returns daily observations as strings and uses "." for missing values.
+// Validate the publisher payload before scoring; never turn malformed or empty
+// responses into a neutral/valid source observation.
+function scompParseFredObservations(payload) {
+  if (payload?.error_message) throw new Error('FRED API error: ' + String(payload.error_message).slice(0, 160));
+  if (!payload || !Array.isArray(payload.observations)) throw new Error('FRED: missing observations array');
+  const byDate = new Map();
+  for (const row of payload.observations) {
+    if (row?.value === '.') continue; // FRED's documented missing-value marker
+    if (typeof row?.date !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}$/.test(row.date)) throw new Error('FRED: invalid observation date');
+    const ts = Date.parse(row.date + 'T00:00:00Z');
+    const value = Number(row.value);
+    if (!Number.isFinite(ts) || new Date(ts).toISOString().slice(0, 10) !== row.date) throw new Error('FRED: invalid observation date');
+    if (!Number.isFinite(value)) throw new Error('FRED: non-numeric observation value');
+    if (!byDate.has(row.date)) byDate.set(row.date, { date: row.date, value: String(value) });
+  }
+  return [...byDate.values()].sort((a, b) => b.date.localeCompare(a.date));
+}
 const SCOMP_NEWS_FEEDS = {
   cryptonews: [{ url: 'https://cointelegraph.com/rss', name: 'CoinTelegraph' }],
   macrogeo: [{ url: 'https://www.investing.com/rss/news_14.rss', name: 'Investing.com Economy' }],
@@ -1954,12 +1973,22 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
       return { foufi: new Error('no usable Foufi digest') };
     }),
     ...Object.entries(SCOMP_FRED).map(([id, cfg]) => run([id], async () => {
-      if (!env.FRED_API_KEY) return { [id]: { status: 'unavailable', error: 'requires FRED_API_KEY secret on the Worker' } };
-      const u = `https://api.stlouisfed.org/fred/series/observations?series_id=${cfg.series}&api_key=${encodeURIComponent(env.FRED_API_KEY)}&file_type=json&sort_order=desc&limit=5`;
+      if (typeof env.FRED_API_KEY !== 'string' || !env.FRED_API_KEY.trim()) {
+        return { [id]: { status: 'unavailable', error: 'requires FRED_API_KEY secret on the Worker' } };
+      }
+      const u = `https://api.stlouisfed.org/fred/series/observations?series_id=${cfg.series}&api_key=${encodeURIComponent(env.FRED_API_KEY.trim())}&file_type=json&sort_order=desc&limit=5`;
       const res = await scompFetch(u, { cf: { cacheTtl: 0, cacheEverything: false } }, opts);
-      const o = (await res.json())?.observations?.filter(x => x.value !== '.');
-      const date = o?.[0]?.date ? Date.parse(o[0].date + 'T00:00:00Z') : null;
-      return { [id]: { score: scompScorers.fred(o, cfg), observed_at: Number.isFinite(date) ? date : null }, __attempts: res.attempts };
+      const o = scompParseFredObservations(await res.json());
+      if (o.length < 2) throw new Error('FRED: fewer than two valid observations');
+      const date = Date.parse(o[0].date + 'T00:00:00Z');
+      if (!Number.isFinite(date)) throw new Error('FRED: latest publisher date is invalid');
+      if (date > now + 5 * 60000) throw new Error('FRED: publisher date is in the future');
+      // FRED daily series are published on business days. Five calendar days
+      // allows normal weekends/holidays while still flagging a stalled feed.
+      if (now - date > 5 * 24 * SCOMP_H) {
+        return { [id]: { status: 'stale', observed_at: date, error: 'FRED latest observation is older than 5 calendar days' }, __attempts: res.attempts };
+      }
+      return { [id]: { score: scompScorers.fred(o, cfg), observed_at: date }, __attempts: res.attempts };
     })),
     run(['ninemag'], async () => {
       const settled = await Promise.allSettled(SCOMP_NINE_MAG.map(sym => scompYahooQuote(sym, opts)));
