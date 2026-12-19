@@ -98,4 +98,22 @@ describe("CryptoPredict X context API", () => {
     const r = await handleCryptoPredictContextApi(req("/v1/context/health","Bearer "+token,"POST"),env,"pulseworker-v1");
     expect(r.status).toBe(405);
   });
+
+  it("serves the CoinGecko global source represented in the catalogue", async () => {
+    vi.stubGlobal("fetch",vi.fn(async () => new Response(JSON.stringify({data:{updated_at:1766100000, market_cap_percentage:{btc:55}}}),{status:200})));
+    const r = await handleCryptoPredictContextApi(req("/v1/context/coingecko/global"),env,"pulseworker-v1",Date.parse("2026-12-19T10:00:00Z"));
+    const body = await r.json();
+    expect(r.status).toBe(200);
+    expect(body.dataset).toBe("global");
+    expect(body.observations.market_cap_percentage.btc).toBe(55);
+    expect(body.provider_time_semantics).toBe("last_updated");
+  });
+  it("keeps every V1 catalogue entry under an explicit policy and sentiment outside CPX transfer", () => {
+    const allowed = ["raw_api_allowed","metadata_only","private_only","disabled","excluded","derived_excluded"];
+    expect(__test.V1_CATALOG.every(x => allowed.includes(x.policy))).toBe(true);
+    expect(new Set(__test.V1_CATALOG.map(x => x.source_id)).size).toBe(__test.V1_CATALOG.length);
+    expect(__test.V1_CATALOG.find(x => x.source_id === "fng").policy).toBe("excluded");
+    expect(__test.V1_CATALOG.find(x => x.source_id === "v1_composite").policy).toBe("derived_excluded");
+    expect(__test.V1_CATALOG.find(x => x.source_id === "global").policy).toBe("raw_api_allowed");
+  });
 });
