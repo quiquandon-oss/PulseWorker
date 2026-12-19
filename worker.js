@@ -1,3 +1,4 @@
+import { handleCryptoPredictContextApi } from './cpx-context-api.js';
 // worker.js — Cloudflare Worker backend for CryptoPulse, exclusively.
 // Rebuilt clean: every route below is one CryptoPulse's index.html actually
 // calls (verified by grepping PULSE_WORKER_URL usage in the live app). Nothing
@@ -2228,6 +2229,10 @@ export default {
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, X-App-Secret, X-History-Token',
     };
+
+    // CryptoPredict X: isolated, authenticated raw-provider context API (no D1 or derived outputs).
+    const cpxContextRoute = await handleCryptoPredictContextApi(request, env, "pulseworker-v1");
+    if (cpxContextRoute) return cpxContextRoute;
 
     // GET /weight-adaptation -- read-only: shadow weight proposals, evidence, out-of-sample check.
     if (url.pathname === '/weight-adaptation' && request.method === 'GET') {
