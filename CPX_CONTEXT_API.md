@@ -18,6 +18,7 @@ Use a unique random token of at least 32 characters for each Worker. Do not reus
 | GET | `/v1/context/health` | yes | yes |
 | GET | `/v1/context/sources` | yes | yes |
 | GET | `/v1/context/fred/series/{series}/observations?observation_start=YYYY-MM-DD&observation_end=YYYY-MM-DD` | DGS10, NASDAQCOM, SP500 | DGS2, DGS10 |
+| GET | `/v1/context/coingecko/global` | yes | no |
 | GET | `/v1/context/coingecko/markets?ids=bitcoin,ethereum,solana,chainlink,hyperliquid&vs_currency=usd` | yes | no |
 | GET | `/v1/context/coingecko/coins/{coin_id}/market-chart?vs_currency=usd&days=1|7|14|30` | yes | no |
 
