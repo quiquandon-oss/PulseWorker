@@ -85,6 +85,7 @@ describe("CryptoPredict X context API", () => {
     expect(body.observations[0].value).toBe(".");
     expect(body.retrieved_at).toBe("2026-12-19T10:00:00.000Z");
     expect(body.provider_time_semantics).toBe("date_only");
+    expect(body.provenance.attribution_notice).toContain("not endorsed or certified");
   });
   it("does not expose provider error bodies or secrets", async () => {
     vi.stubGlobal("fetch",vi.fn(async () => new Response("secret=do-not-return",{status:403})));
@@ -106,6 +107,7 @@ describe("CryptoPredict X context API", () => {
     expect(r.status).toBe(200);
     expect(body.dataset).toBe("global");
     expect(body.observations.market_cap_percentage.btc).toBe(55);
+    expect(body.provenance.attribution_notice).toBe("Data provided by CoinGecko");
     expect(body.provider_time_semantics).toBe("last_updated");
   });
   it("keeps every V1 catalogue entry under an explicit policy and sentiment outside CPX transfer", () => {
@@ -115,6 +117,7 @@ describe("CryptoPredict X context API", () => {
     expect(__test.V1_CATALOG.find(x => x.source_id === "fng").policy).toBe("excluded");
     expect(__test.V1_CATALOG.find(x => x.source_id === "v1_composite").policy).toBe("derived_excluded");
     expect(__test.V1_CATALOG.find(x => x.source_id === "global").policy).toBe("raw_api_allowed");
+    expect(__test.V1_CATALOG.find(x => x.source_id === "global").licence_class).toBe("personal_use_only_attribution_required");
     const expectedSources = ["fng","funding","longshort","hypefunding","oil","usd","gold","global","onchain","cryptonews","macrogeo","geopolitics","regulatory","hloi","riskregime","foufi","yield10y","nasdaq","sp500","sosovalue","etfflows","ninemag","strc"];
     expect(expectedSources.every(id => __test.V1_CATALOG.some(x => x.source_id === id))).toBe(true);
     expect(["coingecko_markets","coingecko_market_chart"].every(id => __test.V1_CATALOG.some(x => x.source_id === id))).toBe(true);
