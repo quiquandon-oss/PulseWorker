@@ -17,6 +17,8 @@ const V1_CATALOG = [
   ["funding","Hyperliquid","derivatives","raw","metadata_only","hourly","provider observation time"],
   ["longshort","Hyperliquid","derivatives","raw","metadata_only","hourly","provider observation time"],
   ["global","CoinGecko","market","raw","raw_api_allowed","provider update","last_updated"],
+  ["coingecko_markets","CoinGecko","market_prices","raw","raw_api_allowed","provider update","last_updated"],
+  ["coingecko_market_chart","CoinGecko","market_history","raw","raw_api_allowed","provider millisecond timestamps","provider timestamp"],
   ["cryptonews","CoinTelegraph","news","raw","metadata_only","feed cadence","published_at"],
   ["macrogeo","Investing.com","macro_news","raw","metadata_only","feed cadence","published_at"],
   ["geopolitics","BBC","geopolitical_news","raw","metadata_only","feed cadence","published_at"],
@@ -133,7 +135,7 @@ export async function handleCryptoPredictContextApi(request, env, worker, now = 
 
   const rid = requestId();
   if (url.pathname === "/v1/context/health") {
-    return json({ok:true,schema_version:"context-api-v1",worker,generated_at:isoNow(now),datasets:worker === "pulseworker-v1" ? ["source_catalog","fred_observations","coingecko_markets","coingecko_market_chart"] : ["source_catalog","fred_observations"]});
+    return json({ok:true,schema_version:"context-api-v1",worker,generated_at:isoNow(now),datasets:worker === "pulseworker-v1" ? ["source_catalog","fred_observations","coingecko_global","coingecko_markets","coingecko_market_chart"] : ["source_catalog","fred_observations"]});
   }
   if (url.pathname === "/v1/context/sources") {
     return json({ok:true,schema_version:"context-api-v1",worker,generated_at:isoNow(now),sources:worker === "pulseworker-v1" ? V1_CATALOG : V2_CATALOG});
@@ -160,6 +162,23 @@ export async function handleCryptoPredictContextApi(request, env, worker, now = 
       return json({ok:true,schema_version:"context-api-v1",worker,provider:"FRED",dataset:series,request_id:rid,
         retrieved_at:isoNow(now),provider_time_semantics:"date_only",observations:payload.observations,
         provenance:{provider_url:"https://api.stlouisfed.org/fred/series/observations",series_id:series,units:series==="DGS2"||series==="DGS10"?"percent":"index",raw:true}});
+    } catch (e) {
+      if (e.name === "AbortError") return json({ok:false,error:"provider_timeout"},504);
+      if (e.message === "rate_limited") return new Response(JSON.stringify({ok:false,error:"rate_limited"}),{status:429,headers:{"Content-Type":"application/json","Cache-Control":"no-store",...(e.retryAfter?{"Retry-After":e.retryAfter}:{})}});
+      return json({ok:false,error:e.message==="too_large"?"response_too_large":"provider_error"},502);
+    }
+  }
+
+  if (url.pathname === "/v1/context/coingecko/global") {
+    if (worker !== "pulseworker-v1") return json({ok:false,error:"forbidden"},403);
+    const headers = {"Accept":"application/json"};
+    if (env.COINGECKO_DEMO_API_KEY) headers["x-cg-demo-api-key"] = env.COINGECKO_DEMO_API_KEY;
+    try {
+      const payload = await fetchJson("https://api.coingecko.com/api/v3/global",headers);
+      if (!payload || typeof payload.data !== "object" || payload.data === null) return json({ok:false,error:"provider_error"},502);
+      return json({ok:true,schema_version:"context-api-v1",worker,provider:"CoinGecko",dataset:"global",request_id:rid,
+        retrieved_at:isoNow(now),provider_time_semantics:"last_updated",observations:payload.data,
+        provenance:{provider_url:"https://api.coingecko.com/api/v3/global",raw:true}});
     } catch (e) {
       if (e.name === "AbortError") return json({ok:false,error:"provider_timeout"},504);
       if (e.message === "rate_limited") return new Response(JSON.stringify({ok:false,error:"rate_limited"}),{status:429,headers:{"Content-Type":"application/json","Cache-Control":"no-store",...(e.retryAfter?{"Retry-After":e.retryAfter}:{})}});
