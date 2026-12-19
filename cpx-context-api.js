@@ -44,7 +44,7 @@ const V1_CATALOG = [
 ].map(([id,provider,family,kind,policy,cadence,timestamp_semantics,note]) => ({
   source_id:id,provider,family,kind,policy,cadence,freshness_window:"not_verified",timestamp_semantics,
   configuration_state:"not_verified", availability: policy === "excluded" ? "removed" : policy === "private_only" ? "segregated" : policy === "raw_api_allowed" ? "api_route" : "catalogue_only",
-  licence_class: policy === "private_only" ? "private_research_only" : policy === "excluded" ? "excluded" : "review_required",
+  licence_class: policy === "private_only" ? "private_research_only" : policy === "excluded" ? "excluded" : policy === "raw_api_allowed" ? "personal_use_only_attribution_required" : "review_required",
   schema_version:"catalog-v1", ...(note ? {note} : {})
 }));
 
@@ -161,7 +161,7 @@ export async function handleCryptoPredictContextApi(request, env, worker, now = 
       if (!Array.isArray(payload.observations)) return json({ok:false,error:"provider_error"},502);
       return json({ok:true,schema_version:"context-api-v1",worker,provider:"FRED",dataset:series,request_id:rid,
         retrieved_at:isoNow(now),provider_time_semantics:"date_only",observations:payload.observations,
-        provenance:{provider_url:"https://api.stlouisfed.org/fred/series/observations",series_id:series,units:series==="DGS2"||series==="DGS10"?"percent":"index",raw:true}});
+        provenance:{provider_url:"https://api.stlouisfed.org/fred/series/observations",series_id:series,units:series==="DGS2"||series==="DGS10"?"percent":"index",raw:true,attribution_notice:"This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis.",terms_url:"https://fred.stlouisfed.org/docs/api/terms_of_use.html"}});
     } catch (e) {
       if (e.name === "AbortError") return json({ok:false,error:"provider_timeout"},504);
       if (e.message === "rate_limited") return new Response(JSON.stringify({ok:false,error:"rate_limited"}),{status:429,headers:{"Content-Type":"application/json","Cache-Control":"no-store",...(e.retryAfter?{"Retry-After":e.retryAfter}:{})}});
@@ -178,7 +178,7 @@ export async function handleCryptoPredictContextApi(request, env, worker, now = 
       if (!payload || typeof payload.data !== "object" || payload.data === null) return json({ok:false,error:"provider_error"},502);
       return json({ok:true,schema_version:"context-api-v1",worker,provider:"CoinGecko",dataset:"global",request_id:rid,
         retrieved_at:isoNow(now),provider_time_semantics:"last_updated",observations:payload.data,
-        provenance:{provider_url:"https://api.coingecko.com/api/v3/global",raw:true}});
+        provenance:{provider_url:"https://api.coingecko.com/api/v3/global",raw:true,attribution_notice:"Data provided by CoinGecko",attribution_url:"https://www.coingecko.com/en/api"}});
     } catch (e) {
       if (e.name === "AbortError") return json({ok:false,error:"provider_timeout"},504);
       if (e.message === "rate_limited") return new Response(JSON.stringify({ok:false,error:"rate_limited"}),{status:429,headers:{"Content-Type":"application/json","Cache-Control":"no-store",...(e.retryAfter?{"Retry-After":e.retryAfter}:{})}});
@@ -206,7 +206,7 @@ export async function handleCryptoPredictContextApi(request, env, worker, now = 
       if (!Array.isArray(payload)) return json({ok:false,error:"provider_error"},502);
       return json({ok:true,schema_version:"context-api-v1",worker,provider:"CoinGecko",dataset:"markets",request_id:rid,
         retrieved_at:isoNow(now),provider_time_semantics:"last_updated",observations:payload,
-        provenance:{provider_url:"https://api.coingecko.com/api/v3/coins/markets",asset_ids:ids,vs_currency:"usd",raw:true}});
+        provenance:{provider_url:"https://api.coingecko.com/api/v3/coins/markets",asset_ids:ids,vs_currency:"usd",raw:true,attribution_notice:"Data provided by CoinGecko",attribution_url:"https://www.coingecko.com/en/api"}});
     } catch (e) {
       if (e.name === "AbortError") return json({ok:false,error:"provider_timeout"},504);
       if (e.message === "rate_limited") return new Response(JSON.stringify({ok:false,error:"rate_limited"}),{status:429,headers:{"Content-Type":"application/json","Cache-Control":"no-store",...(e.retryAfter?{"Retry-After":e.retryAfter}:{})}});
@@ -228,7 +228,7 @@ export async function handleCryptoPredictContextApi(request, env, worker, now = 
       if (!Array.isArray(payload.prices) || !Array.isArray(payload.market_caps) || !Array.isArray(payload.total_volumes)) return json({ok:false,error:"provider_error"},502);
       return json({ok:true,schema_version:"context-api-v1",worker,provider:"CoinGecko",dataset:"market_chart",request_id:rid,
         retrieved_at:isoNow(now),provider_time_semantics:"provider_millisecond_timestamps",observations:payload,
-        provenance:{provider_url:"https://api.coingecko.com/api/v3/coins/"+coin+"/market_chart",coin_id:coin,days:Number(days),vs_currency:"usd",raw:true}});
+        provenance:{provider_url:"https://api.coingecko.com/api/v3/coins/"+coin+"/market_chart",coin_id:coin,days:Number(days),vs_currency:"usd",raw:true,attribution_notice:"Data provided by CoinGecko",attribution_url:"https://www.coingecko.com/en/api"}});
     } catch (e) {
       if (e.name === "AbortError") return json({ok:false,error:"provider_timeout"},504);
       if (e.message === "rate_limited") return new Response(JSON.stringify({ok:false,error:"rate_limited"}),{status:429,headers:{"Content-Type":"application/json","Cache-Control":"no-store",...(e.retryAfter?{"Retry-After":e.retryAfter}:{})}});
