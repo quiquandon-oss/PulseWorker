@@ -13,7 +13,7 @@ const FRED_SERIES_BY_WORKER = {
 };
 
 const V1_CATALOG = [
-  ["fng","Alternative.me","market_sentiment","raw","metadata_only","daily","provider timestamp"],
+  ["fng","Alternative.me","market_sentiment","raw","excluded","daily","provider timestamp","sentiment excluded by project policy"],
   ["funding","Hyperliquid","derivatives","raw","metadata_only","hourly","provider observation time"],
   ["longshort","Hyperliquid","derivatives","raw","metadata_only","hourly","provider observation time"],
   ["global","CoinGecko","market","raw","raw_api_allowed","provider update","last_updated"],
@@ -36,7 +36,7 @@ const V1_CATALOG = [
   ["strc","Yahoo Finance","equities","raw","metadata_only","provider cadence","provider timestamp"],
   ["hloi","PulseWorker V1","derived_market_metric","derived","derived_excluded","hourly","snapshot time"],
   ["riskregime","PulseWorker V1","risk_regime","derived","derived_excluded","hourly","calculation time"],
-  ["v1_composite","PulseWorker V1","sentiment_composite","derived","derived_excluded","hourly","calculation time"],
+  ["v1_composite","PulseWorker V1","sentiment_composite","derived","derived_excluded","hourly","calculation time","sentiment excluded by project policy"],
   ["foufi_digest","PulseWorker V1","video_summary","derived","derived_excluded","per publication","processing time"],
   ["source_weights","PulseWorker V1","source_quality","derived","derived_excluded","periodic","calculation time"]
 ].map(([id,provider,family,kind,policy,cadence,timestamp_semantics,note]) => ({
