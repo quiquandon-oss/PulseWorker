@@ -95,7 +95,7 @@ function validDate(s) {
 }
 function daysBetween(a,b) { return Math.floor((Date.parse(b+"T00:00:00Z")-Date.parse(a+"T00:00:00Z"))/86400000); }
 function rateAllowed(token, now) {
-  // Per-isolate safety ceiling. A platform-level rate-limit binding is still required before public deployment.
+  // Per-isolate safety ceiling, in addition to the required CPX_RATE_LIMITER platform binding.
   let key = "cpx-consumer";
   let w = rateWindows.get(key);
   if (!w || now-w.start >= RATE_WINDOW_MS) { w={start:now,count:0}; rateWindows.set(key,w); }
@@ -157,7 +157,13 @@ export async function handleCryptoPredictContextApi(request, env, worker, now = 
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
   if (!expected || expected.length < 32) return json({ok:false,error:"service_unavailable"},503);
   if (!safeEqual(token, expected)) return json({ok:false,error:"unauthorized"},401);
-  if (!rateAllowed(token,now)) return json({ok:false,error:"rate_limited"},429);
+  // Platform-level limit (Cloudflare Workers Rate Limiting binding), required:
+  // without it the API fails closed. The per-isolate counter stays as a second ceiling.
+  const limiter = env.CPX_RATE_LIMITER;
+  if (!limiter || typeof limiter.limit !== "function") return json({ok:false,error:"service_unavailable"},503);
+  let platform;
+  try { platform = await limiter.limit({key:"cpx-consumer"}); } catch { return json({ok:false,error:"service_unavailable"},503); }
+  if (!platform || platform.success !== true || !rateAllowed(token,now)) return json({ok:false,error:"rate_limited"},429);
 
   const rid = requestId();
   if (url.pathname === "/v1/context/health") {

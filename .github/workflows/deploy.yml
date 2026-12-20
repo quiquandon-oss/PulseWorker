@@ -13,3 +13,9 @@ jobs:
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          # CryptoPredict X read token, uploaded as a Worker secret from the GitHub secret
+          # of the same name (never printed). A missing GitHub secret fails the deploy.
+          secrets: |
+            CPX_READ_TOKEN_V1
+        env:
+          CPX_READ_TOKEN_V1: ${{ secrets.CPX_READ_TOKEN_V1 }}
