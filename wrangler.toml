@@ -15,3 +15,12 @@ database_id = "f91ca980-b886-423a-bd6f-f3baea46d181"
 
 [triggers]
 crons = ["0 6,18 * * *", "*/15 * * * *", "0 * * * *"]
+
+# CryptoPredict X context API (cpx-context-api.js): required platform rate limit, one global key.
+# Without this binding /v1/context/* answers 503 (fail closed). Namespace 7411 is used by nothing else.
+# Declared as [[unsafe.bindings]] because cloudflare/wrangler-action@v3 (wrangler 3.90) ignores [[ratelimits]].
+[[unsafe.bindings]]
+name = "CPX_RATE_LIMITER"
+type = "ratelimit"
+namespace_id = "7411"
+simple = { limit = 60, period = 60 }
