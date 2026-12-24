@@ -12,6 +12,13 @@ All routes require `Authorization: Bearer <dedicated consumer token>`.
 
 Use a unique random token of at least 32 characters for each Worker. Do not reuse APP_SECRET, OPS_ADMIN_TOKEN, STAGE7_ADMIN_TOKEN, or any UI/session token. Never place tokens in URLs, source, Actions output, or logs.
 
+### GitHub identity (raw sources on V1 only)
+
+Owner decision 57, 24 Dec 2026, code in `cpx-github-identity.js`. The hourly CryptoPredict X run can also log in with a
+token that GitHub signs for that run. No key is stored for it. V1 accepts it only for `/v1/context/raw*`, and only from
+`collect.yml` on `main` of the CryptoPredictX repository (checked by repository id and owner id), with the audience
+`pulseworker-v1-raw`. If the public keys of GitHub cannot be read, V1 answers 503. The stored token still works.
+
 ## Routes
 
 | Method | Route | V1 | V2 |

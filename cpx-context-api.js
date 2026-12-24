@@ -2,6 +2,7 @@
 // Owner decision, 24 Dec 2026: every V1 and V2 source is available raw through /v1/context/raw (see cpx-raw.js).
 // V1/V2 scores, composites, risk regime and forecasts are never served.
 import { FRED_HEADERS, RAW_SOURCES, RAW_VERSION, latestRaw, rawHistory } from "./cpx-raw.js";
+import { checkGithubIdentity } from "./cpx-github-identity.js";
 const MAX_FRED_DAYS = 400;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const RATE_WINDOW_MS = 60_000;
@@ -159,8 +160,15 @@ export async function handleCryptoPredictContextApi(request, env, worker, now = 
   const expected = worker === "pulseworker-v1" ? env.CPX_READ_TOKEN_V1 : env.CPX_READ_TOKEN_V2;
   const auth = request.headers.get("Authorization") || "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-  if (!expected || expected.length < 32) return json({ok:false,error:"service_unavailable"},503);
-  if (!safeEqual(token, expected)) return json({ok:false,error:"unauthorized"},401);
+  // Two ways in: the stored token (all routes), or a signed GitHub identity (raw sources on V1 only, owner decision 57).
+  const raw = worker === "pulseworker-v1" && /^\/v1\/context\/raw(\/|$)/.test(url.pathname);
+  if (raw && token.split(".").length === 3 && !safeEqual(token, expected)) {
+    const identity = await checkGithubIdentity(token,{now});
+    if (identity !== "ok") return identity === "unavailable" ? json({ok:false,error:"service_unavailable"},503) : json({ok:false,error:"unauthorized"},401);
+  } else {
+    if (!expected || expected.length < 32) return json({ok:false,error:"service_unavailable"},503);
+    if (!safeEqual(token, expected)) return json({ok:false,error:"unauthorized"},401);
+  }
   // Platform-level limit (Cloudflare Workers Rate Limiting binding), required:
   // without it the API fails closed. The per-isolate counter stays as a second ceiling.
   const limiter = env.CPX_RATE_LIMITER;
