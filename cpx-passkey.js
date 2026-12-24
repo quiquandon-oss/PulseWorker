@@ -99,7 +99,8 @@ const reply = (request, status, body) => new Response(JSON.stringify(body), { st
 export async function passkeyGate(request, env, now = Date.now()) {
   const path = new URL(request.url).pathname, step = /^\/passkey\/(\w+)$/.exec(path)?.[1], isPrivate = PRIVATE_ROUTES.includes(path);
   if (!step && !isPrivate) return null;
-  if (request.method === 'OPTIONS') return step || env.PASSKEY_LOCK === '1' ? new Response(null, { status: 204, headers: headers(request) }) : null;
+  // Our own page may send its login also while the lock is still off. The old answer does not allow that header.
+  if (request.method === 'OPTIONS') return step || env.PASSKEY_LOCK === '1' || request.headers.get('Origin') === ORIGIN ? new Response(null, { status: 204, headers: headers(request) }) : null;
   if (isPrivate) {
     if (env.PASSKEY_LOCK !== '1') return null;
     try {

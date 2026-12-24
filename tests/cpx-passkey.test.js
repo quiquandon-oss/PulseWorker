@@ -100,3 +100,13 @@ describe('the login', () => {
     await call('/passkey/logout', { token }); expect((await call('/txs-backup', { method: 'GET', token })).status).toBe(401);
   });
 });
+
+describe('the question a browser asks first', () => {
+  it('lets our page send its login, with the lock on or off, and no other page', async () => {
+    for (const lock of ['1', undefined]) for (const path of [...PRIVATE_ROUTES, '/passkey/login']) {
+      env.PASSKEY_LOCK = lock; const r = await call(path, { method: 'OPTIONS' });
+      expect(r.status).toBe(204); expect(r.headers.get('Access-Control-Allow-Origin')).toBe(ORIGIN); expect(r.headers.get('Access-Control-Allow-Headers')).toMatch(/Authorization/);
+      const other = await call(path, { method: 'OPTIONS', origin: 'https://other.example' }); expect(other?.headers.get('Access-Control-Allow-Origin') ?? null).toBeNull();
+    }
+  });
+});
