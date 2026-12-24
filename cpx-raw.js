@@ -102,7 +102,8 @@ export function rawTap(now) {
 
 // ---- FRED: three planned reads a day -------------------------------------------------------------------------------
 // New values appear about 22:00 UTC (10-year rate), 03:00-05:00 UTC (Nasdaq, S&P 500) and sometimes 15:00-16:00 UTC
-// (S&P 500). A failed read stays due, so each hourly run tries again until it succeeds.
+// (S&P 500). A failed read stays due, so each hourly run tries again until it succeeds. With nothing stored, the first
+// hourly run reads at once: a one-time start read, so V1 and the monitor do not wait hours for a first value.
 export const FRED_READ_HOURS_UTC = [6, 17, 23];
 export const FRED_HEADERS = { 'User-Agent': 'PulseWorker/1.0 (economic data reader)', Accept: 'application/json' };
 export function fredReadDue(lastReadMs, now) {

@@ -182,12 +182,17 @@ describe('FRED: three planned reads a day, the stored value in between', () => {
     expect(fredReadDue(at(24, 17), at(25, 0, 30))).toBe(true);
     expect(fredReadDue(undefined, at(24, 12))).toBe(true);
   });
-  it('reads at once when nothing is stored, then only three times in 24 hours', async () => {
-    const env = db();
-    expect((await hour(env, at(23, 12))).calls).toHaveLength(3);
+  it('reads once at the start when nothing is stored, then exactly three times in every 24 hours', async () => {
+    const env = db(), hours = [];
+    for (let i = 0; i < 72; i++) { const r = await hour(env, at(23, 12) + i * H); if (r.calls.length) hours.push([(12 + i) % 24, r.calls.length]); for (const id of IDS) expect(r.by[id].status).toBe('ok'); }
+    const day = [[17, 3], [23, 3], [6, 3]];                // [hour UTC, requests: one per series]
+    expect(hours).toEqual([[12, 3], ...day, ...day, ...day]);
+  });
+  it('no start read when a value is already stored, as after the hourly version', async () => {
+    const env = db(); await hour(env, at(24, 10));
     const hours = [];
-    for (let i = 1; i <= 24; i++) { const r = await hour(env, at(23, 12) + i * H); if (r.calls.length) hours.push([(12 + i) % 24, r.calls.length]); for (const id of IDS) expect(r.by[id].status).toBe('ok'); }
-    expect(hours).toEqual([[17, 3], [23, 3], [6, 3]]);
+    for (let i = 1; i <= 24; i++) if ((await hour(env, at(24, 10) + i * H)).calls.length) hours.push((10 + i) % 24);
+    expect(hours).toEqual([17, 23, 6]);
   });
   it('a stored value gives the same score and the same observation date as a read', async () => {
     const env = db(), a = await hour(env, at(24, 7)), b = await hour(env, at(24, 8));
