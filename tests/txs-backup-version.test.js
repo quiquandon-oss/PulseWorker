@@ -37,6 +37,14 @@ describe('the version of the purchase list', () => {
   it('the newest list is the last one saved, also when its time is earlier', async () => {
     db.exec("INSERT INTO txs_backup (ts,n_txs,txs_json) VALUES (1500,0,'[]'),(1497,0,'[]')"); expect((await get()).version).toBe(2);
   });
+  it('no cache may keep a private answer, with or without the lock, also after a fault', async () => {
+    const cache = async (path, o) => { const r = await worker.fetch(new Request('https://w.example' + path, o), env); return [r.status, r.headers.get('Cache-Control')]; };
+    const all = async () => [await cache('/txs-backup'), await cache('/portfolio-history?hours=1'), await cache('/txs-backup', { method: 'POST', body: '{' }), await cache('/portfolio-log', { method: 'POST', body: '{' })];
+    for (const a of await all()) expect(a[1]).toBe('no-store');
+    await post({ txs: [row()], version: 0 }); expect(await cache('/txs-backup')).toEqual([200, 'no-store']);
+    env.PASSKEY_LOCK = '1'; for (const a of await all()) { expect(a[0]).toBeGreaterThanOrEqual(401); expect(a[1]).toBe('no-store'); }
+    env.PASSKEY_LOCK = undefined; env.DB = null; expect((await cache('/txs-backup'))[1]).toBe('no-store');
+  });
   it('still takes a page from before this rule', async () => {
     expect(await post({ txs: [row()] })).toEqual({ status: 200, ok: true }); expect((await get()).txs).toEqual([row()]);
   });

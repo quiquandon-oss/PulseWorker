@@ -1,5 +1,5 @@
 import { handleCryptoPredictContextApi } from './cpx-context-api.js';
-import { passkeyGate } from './cpx-passkey.js';
+import { PRIVATE_ROUTES, passkeyGate } from './cpx-passkey.js';
 import { CAPTURE, FRED_HEADERS, collectExtra, fredReadDue, lastFredReads, rawTap, storeRaw } from './cpx-raw.js';
 // worker.js — Cloudflare Worker backend for CryptoPulse, exclusively.
 // Rebuilt clean: every route below is one CryptoPulse's index.html actually
@@ -2269,6 +2269,8 @@ export default {
     // Passkey login, and the lock of the private routes (purchase list, portfolio value).
     const passkeyRoute = await passkeyGate(request, env);
     if (passkeyRoute) return passkeyRoute;
+    // No browser and no cache on the way may keep a private answer. Every answer of these routes, errors too, uses corsHeaders.
+    if (PRIVATE_ROUTES.includes(url.pathname)) corsHeaders['Cache-Control'] = 'no-store';
 
     // CryptoPredict X: authenticated read-only context API (raw sources, no scores or forecasts).
     const cpxContextRoute = await handleCryptoPredictContextApi(request, env, "pulseworker-v1");
