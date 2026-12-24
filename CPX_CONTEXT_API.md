@@ -34,6 +34,8 @@ Use a unique random token of at least 32 characters for each Worker. Do not reus
   that V2 fills, because V1 and V2 use one database.
 - **Every source has one status: `ok` or `stale`.** `stale` comes with a short reason: old data, failed reads, no data,
   or no collector.
+- **FRED** (`yield10y`, `nasdaq`, `sp500`) is read at 06, 17 and 23 UTC, with hourly tries after a failure. It is
+  `stale` when no read has succeeded for 14 hours.
 - **Foufi** gives the title, the AI summary and the up/down opinion, by owner decision.
 - **Never served:** V1/V2 scores, composites, risk regime, forecasts.
 

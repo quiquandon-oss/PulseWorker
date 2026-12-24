@@ -24,6 +24,8 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 //   others = tables that V1 and V2 already fill with raw values
 // maxAge: the source is stale when its newest data is older. checkAge: same, for the last successful check of a feed
 // that can be quiet for days without a fault.
+// readAge: a source that is not read each hour is stale when its last successful read is older (default 3 hours).
+const FRED_READ_AGE = 14 * H; // longest planned gap is 11 hours, plus 3 hourly tries
 const S = (provider, group, store, maxAge, extra = {}) => ({ provider, group, store, maxAge, ...extra });
 export const RAW_SOURCES = {
   btc: S('Hyperliquid', 'Market', 'live', 3 * H, { hist: 'candles', coin: 'BTC' }),
@@ -37,10 +39,10 @@ export const RAW_SOURCES = {
   oil: S('Hyperliquid', 'Macro', 'snap', 3 * H, { hist: 'candles', coin: 'xyz:BRENTOIL' }),
   usd: S('Hyperliquid', 'Macro', 'snap', 3 * H, { hist: 'candles', coin: 'xyz:EUR' }),
   gold: S('Hyperliquid', 'Macro', 'snap', 3 * H, { hist: 'candles', coin: 'xyz:GOLD' }),
-  yield10y: S('FRED', 'Macro', 'snap', 6 * DAY, { hist: 'fred', series: 'DGS10' }),
+  yield10y: S('FRED', 'Macro', 'snap', 6 * DAY, { hist: 'fred', series: 'DGS10', readAge: FRED_READ_AGE }),
   yield2y: S('FRED', 'Macro', 'events', 6 * DAY, { hist: 'fred', source: 'macro_fred', only: 'DGS2', series: 'DGS2' }),
-  nasdaq: S('FRED', 'Macro', 'snap', 6 * DAY, { hist: 'fred', series: 'NASDAQCOM' }),
-  sp500: S('FRED', 'Macro', 'snap', 6 * DAY, { hist: 'fred', series: 'SP500' }),
+  nasdaq: S('FRED', 'Macro', 'snap', 6 * DAY, { hist: 'fred', series: 'NASDAQCOM', readAge: FRED_READ_AGE }),
+  sp500: S('FRED', 'Macro', 'snap', 6 * DAY, { hist: 'fred', series: 'SP500', readAge: FRED_READ_AGE }),
   ninemag: S('Yahoo Finance', 'Equities', 'snap', 5 * DAY, { hist: 'yahoo', symbols: NINE }),
   strc: S('Yahoo Finance', 'Equities', 'snap', 5 * DAY, { hist: 'yahoo', symbols: ['STRC'] }),
   global: S('CoinGecko', 'Market', 'snap', 3 * H),
@@ -96,6 +98,31 @@ export function rawTap(now) {
   const rows = new Map();
   const tap = (id, values, observedAt = now) => { if (RAW_SOURCES[id] && hasData(values)) rows.set(id, { id, observedAt: observedAt ?? now, values }); };
   return { tap, rows };
+}
+
+// ---- FRED: three planned reads a day -------------------------------------------------------------------------------
+// New values appear about 22:00 UTC (10-year rate), 03:00-05:00 UTC (Nasdaq, S&P 500) and sometimes 15:00-16:00 UTC
+// (S&P 500). A failed read stays due, so each hourly run tries again until it succeeds. With nothing stored, the first
+// hourly run reads at once: a one-time start read, so V1 and the monitor do not wait hours for a first value.
+export const FRED_READ_HOURS_UTC = [6, 17, 23];
+export const FRED_HEADERS = { 'User-Agent': 'PulseWorker/1.0 (economic data reader)', Accept: 'application/json' };
+export function fredReadDue(lastReadMs, now) {
+  const today = Math.floor(now / DAY) * DAY;
+  const planned = [today - DAY, today].flatMap((d) => FRED_READ_HOURS_UTC.map((h) => d + h * H)).filter((t) => t <= now);
+  return !(lastReadMs >= Math.max(...planned));
+}
+// Last successful read per FRED source: { fetched_at, observed_at, observations } with the newest observation first.
+export async function lastFredReads(env) {
+  const ids = Object.keys(RAW_SOURCES).filter((id) => RAW_SOURCES[id].hist === 'fred' && RAW_SOURCES[id].store === 'snap');
+  const out = new Map();
+  for (const id of ids) {
+    const [r] = await query(env, 'SELECT observed_at, fetched_at, values_json FROM cpx_raw_snapshots WHERE source_id = ? ORDER BY slot_ts DESC LIMIT 1', id);
+    const v = r && parse(r.values_json);
+    if (num(v?.value) !== null && num(v?.previous) !== null) {
+      out.set(id, { fetched_at: r.fetched_at, observed_at: r.observed_at, observations: [{ date: v.date, value: v.value }, { value: v.previous }] });
+    }
+  }
+  return out;
 }
 
 export async function storeRaw(env, rows, now) {
@@ -171,7 +198,7 @@ export function rawStatus(src, row, now) {
     if (!row.checked_at || now - row.checked_at > src.checkAge) return { status: 'stale', reason: 'Collector has not succeeded in time' };
     return { status: 'ok', reason: '' };
   }
-  if (src.store === 'snap' && now - row.checked_at > 3 * H) return { status: 'stale', reason: 'Last hourly reads failed' };
+  if (src.store === 'snap' && now - row.checked_at > (src.readAge ?? 3 * H)) return { status: 'stale', reason: 'Last reads failed' };
   if (!row.observed_at || now - row.observed_at > src.maxAge) return { status: 'stale', reason: 'Provider data is too old' };
   if (row.observed_at - now > 10 * 60000) return { status: 'stale', reason: 'Time is in the future' };
   return { status: 'ok', reason: '' };
@@ -223,7 +250,7 @@ const HISTORY = {
   async fred(src, from, to, { env, fetchImpl }) {
     if (!env.FRED_API_KEY) throw new Error('provider_unavailable');
     const day = (t) => new Date(t).toISOString().slice(0, 10);
-    const j = await getJson(fetchImpl, `https://api.stlouisfed.org/fred/series/observations?series_id=${src.series}&api_key=${encodeURIComponent(env.FRED_API_KEY.trim())}&file_type=json&observation_start=${day(from)}&observation_end=${day(to)}`);
+    const j = await getJson(fetchImpl, `https://api.stlouisfed.org/fred/series/observations?series_id=${src.series}&api_key=${encodeURIComponent(env.FRED_API_KEY.trim())}&file_type=json&observation_start=${day(from)}&observation_end=${day(to)}`, { headers: FRED_HEADERS });
     return (j.observations || []).filter((o) => num(o.value) !== null).map((o) => ({ t: fredKnownAt(o.date), observed_at: Date.parse(o.date + 'T00:00:00Z'), values: { value: num(o.value) } }));
   },
   async yahoo(src, from, to, { fetchImpl }) {

@@ -19,7 +19,7 @@
 | ninemag, strc | 8, 5 | **yes** (the Yahoo chart call `/stock-proxy` and `/strc-proxy` make) | **Evidenced (indirect):** through those routes, 206 / 206 readings. |
 | hloi, riskregime, foufi | 4, 4, 6 | **yes** (this Worker's own tables) | Internal. |
 | fng, global, onchain | 14, 6, 8 | **yes** (alternative.me, CoinGecko, mempool.space) | **Not demonstrated:** the page calls these hosts directly, not through the Worker, and the sandbox blocks them. CoinGecko answered only 124 / 206 times even from the browser (rate limits). The collector supports an optional Demo API key to avoid reliance on shared keyless egress. |
-| yield10y, nasdaq, sp500 | 5, 6, 6 | only with the `FRED_API_KEY` secret | FRED is reached through `/macro-proxy` (202–204 / 206). Server-side collection needs the secret. |
+| yield10y, nasdaq, sp500 | 5, 6, 6 | only with the `FRED_API_KEY` secret | FRED is reached through `/macro-proxy` (202–204 / 206). Server-side collection needs the secret. Read at 06, 17 and 23 UTC, not hourly: FRED publishes once per working day. A failed read is tried again each hour. If no value is stored yet, there is one extra start read. Between reads, and after a failed read, the last stored value (`cpx_raw_snapshots`) is scored; after a failed read `error` says so. |
 | sosovalue | 15 | only with the `SOSO_API_KEY` secret | Not demonstrated from Cloudflare (the page calls it directly). |
 | etfflows | 10 | **not ported** | Depends on the browser ETF panel logic. |
 
