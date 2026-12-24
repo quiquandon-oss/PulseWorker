@@ -2796,13 +2796,20 @@ RULES:
 
     if (url.pathname === '/txs-backup' && request.method === 'POST') {
       try {
-        const { txs } = await request.json();
+        // `version` is the number of the list that the page read before. The database compares and writes in one statement,
+        // so when two devices save at the same time, one is refused and must read again. A page from before this rule sends none.
+        const { txs, version } = await request.json();
+        if (version !== undefined && !(Number.isSafeInteger(version) && version >= 0)) throw new Error('bad version');
         const check = isValidTxsPayload(txs);
         if (!check.valid) throw new Error(check.error);
         const json = JSON.stringify(txs);
         if (json.length > 2_000_000) throw new Error('payload too large -- refusing');
-        await env.DB.prepare('INSERT INTO txs_backup (ts, n_txs, txs_json) VALUES (?,?,?)').bind(Date.now(), txs.length, json).run();
-        await env.DB.prepare('DELETE FROM txs_backup WHERE id NOT IN (SELECT id FROM txs_backup ORDER BY ts DESC LIMIT 10)').run();
+        const saved = version === undefined
+          ? await env.DB.prepare('INSERT INTO txs_backup (ts, n_txs, txs_json) VALUES (?,?,?)').bind(Date.now(), txs.length, json).run()
+          : await env.DB.prepare('INSERT INTO txs_backup (ts, n_txs, txs_json) SELECT ?,?,? WHERE COALESCE((SELECT MAX(id) FROM txs_backup),0)=?').bind(Date.now(), txs.length, json, version).run();
+        if (version !== undefined && saved.meta.changes !== 1) return new Response(JSON.stringify({ ok: false, error: 'changed' }), { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        // By number, not by time: two saves in the same moment can have their times in the wrong order.
+        await env.DB.prepare('DELETE FROM txs_backup WHERE id NOT IN (SELECT id FROM txs_backup ORDER BY id DESC LIMIT 10)').run();
         return new Response(JSON.stringify({ ok: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
       } catch (err) {
         return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
@@ -2810,9 +2817,9 @@ RULES:
     }
     if (url.pathname === '/txs-backup' && request.method === 'GET') {
       try {
-        const row = await env.DB.prepare('SELECT ts, n_txs, txs_json FROM txs_backup ORDER BY ts DESC LIMIT 1').first();
-        if (!row) return new Response(JSON.stringify({ ok: true, found: false }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
-        return new Response(JSON.stringify({ ok: true, found: true, ts: row.ts, n_txs: row.n_txs, txs: JSON.parse(row.txs_json) }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        const row = await env.DB.prepare('SELECT id, ts, n_txs, txs_json FROM txs_backup ORDER BY id DESC LIMIT 1').first();
+        if (!row) return new Response(JSON.stringify({ ok: true, found: false, version: 0 }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        return new Response(JSON.stringify({ ok: true, found: true, version: row.id, ts: row.ts, n_txs: row.n_txs, txs: JSON.parse(row.txs_json) }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
       } catch (err) {
         return new Response(JSON.stringify({ ok: false, error: err.message }), { status: 500, headers: corsHeaders });
       }
