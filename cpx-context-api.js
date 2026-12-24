@@ -1,6 +1,7 @@
-// CryptoPredict X raw-context API. This is a narrow, read-only provider relay.
-// Only original FRED and CoinGecko provider responses are transferable.
-// No D1 reads, sentiment, scores, news bodies, ETF rows, or derived outputs.
+// CryptoPredict X context API: authenticated and read-only.
+// Owner decision, 24 Dec 2026: every V1 and V2 source is available raw through /v1/context/raw (see cpx-raw.js).
+// V1/V2 scores, composites, risk regime and forecasts are never served.
+import { RAW_SOURCES, RAW_VERSION, latestRaw, rawHistory } from "./cpx-raw.js";
 const MAX_FRED_DAYS = 400;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const RATE_WINDOW_MS = 60_000;
@@ -13,29 +14,29 @@ const FRED_SERIES_BY_WORKER = {
 };
 
 const V1_CATALOG = [
-  ["fng","Alternative.me","market_sentiment","raw","excluded","daily","provider timestamp","sentiment excluded by project policy"],
-  ["funding","Hyperliquid","derivatives","raw","metadata_only","hourly","provider observation time"],
-  ["longshort","Hyperliquid","derivatives","raw","metadata_only","hourly","provider observation time"],
+  ["fng","Alternative.me","market_sentiment","raw","raw_api_allowed","daily","provider timestamp"],
+  ["funding","Hyperliquid","derivatives","raw","raw_api_allowed","hourly","provider observation time"],
+  ["longshort","Hyperliquid","derivatives","raw","raw_api_allowed","hourly","provider observation time"],
   ["global","CoinGecko","market","raw","raw_api_allowed","provider update","last_updated"],
   ["coingecko_markets","CoinGecko","market_prices","raw","raw_api_allowed","provider update","last_updated"],
   ["coingecko_market_chart","CoinGecko","market_history","raw","raw_api_allowed","provider millisecond timestamps","provider timestamp"],
-  ["cryptonews","CoinTelegraph","news","raw","metadata_only","feed cadence","published_at"],
-  ["macrogeo","Investing.com","macro_news","raw","metadata_only","feed cadence","published_at"],
-  ["geopolitics","BBC","geopolitical_news","raw","metadata_only","feed cadence","published_at"],
-  ["regulatory","CoinDesk + The Block","regulatory_news","raw","metadata_only","feed cadence","published_at"],
+  ["cryptonews","CoinTelegraph","news","raw","raw_api_allowed","feed cadence","published_at"],
+  ["macrogeo","Investing.com","macro_news","raw","raw_api_allowed","feed cadence","published_at"],
+  ["geopolitics","BBC","geopolitical_news","raw","raw_api_allowed","feed cadence","published_at"],
+  ["regulatory","CoinDesk + The Block","regulatory_news","raw","raw_api_allowed","feed cadence","published_at"],
   ["sosovalue","SoSoValue","market_context","raw","excluded","unknown","unknown","removed by project decision"],
-  ["onchain","mempool.space","onchain","raw","metadata_only","provider cadence","provider timestamp"],
-  ["oil","Hyperliquid","macro_market","raw","metadata_only","hourly","provider observation time"],
+  ["onchain","mempool.space","onchain","raw","raw_api_allowed","provider cadence","provider timestamp"],
+  ["oil","Hyperliquid","macro_market","raw","raw_api_allowed","hourly","provider observation time"],
   ["yield10y","FRED","macro","raw","raw_api_allowed","daily","date-only"],
-  ["usd","Hyperliquid","macro_market","raw","metadata_only","hourly","provider observation time"],
+  ["usd","Hyperliquid","macro_market","raw","raw_api_allowed","hourly","provider observation time"],
   ["nasdaq","FRED","macro_market","raw","raw_api_allowed","daily","date-only"],
   ["sp500","FRED","macro_market","raw","raw_api_allowed","daily","date-only"],
-  ["ninemag","Yahoo Finance","equities","raw","metadata_only","provider cadence","provider timestamp"],
-  ["foufi","YouTube","video_information","raw","metadata_only","per publication","published_at"],
+  ["ninemag","Yahoo Finance","equities","raw","raw_api_allowed","provider cadence","provider timestamp"],
+  ["foufi","YouTube","video_information","raw","raw_api_allowed","per publication","published_at"],
   ["etfflows","CryptoETF.today","etf","raw","private_only","T+1","provider date"],
-  ["hypefunding","Hyperliquid","derivatives","raw","metadata_only","hourly","provider observation time"],
-  ["gold","Hyperliquid","macro_market","raw","metadata_only","hourly","provider observation time"],
-  ["strc","Yahoo Finance","equities","raw","metadata_only","provider cadence","provider timestamp"],
+  ["hypefunding","Hyperliquid","derivatives","raw","raw_api_allowed","hourly","provider observation time"],
+  ["gold","Hyperliquid","macro_market","raw","raw_api_allowed","hourly","provider observation time"],
+  ["strc","Yahoo Finance","equities","raw","raw_api_allowed","provider cadence","provider timestamp"],
   ["hloi","PulseWorker V1","derived_market_metric","derived","derived_excluded","hourly","snapshot time"],
   ["riskregime","PulseWorker V1","risk_regime","derived","derived_excluded","hourly","calculation time"],
   ["v1_composite","PulseWorker V1","sentiment_composite","derived","derived_excluded","hourly","calculation time","sentiment excluded by project policy"],
@@ -170,10 +171,31 @@ export async function handleCryptoPredictContextApi(request, env, worker, now = 
 
   const rid = requestId();
   if (url.pathname === "/v1/context/health") {
-    return json({ok:true,schema_version:"context-api-v1",worker,generated_at:isoNow(now),datasets:worker === "pulseworker-v1" ? ["source_catalog","fred_observations","coingecko_global","coingecko_markets","coingecko_market_chart"] : ["source_catalog","fred_observations"]});
+    return json({ok:true,schema_version:"context-api-v1",worker,generated_at:isoNow(now),datasets:worker === "pulseworker-v1" ? ["source_catalog","fred_observations","coingecko_global","coingecko_markets","coingecko_market_chart","raw_sources"] : ["source_catalog","fred_observations"]});
   }
   if (url.pathname === "/v1/context/sources") {
     return json({ok:true,schema_version:"context-api-v1",worker,generated_at:isoNow(now),sources:worker === "pulseworker-v1" ? V1_CATALOG : V2_CATALOG});
+  }
+
+  // All sources, raw. V1 and V2 share one database, so this Worker serves both.
+  if (url.pathname === "/v1/context/raw" || url.pathname.startsWith("/v1/context/raw/")) {
+    if (worker !== "pulseworker-v1") return json({ok:false,error:"forbidden"},403);
+    const head = {ok:true,schema_version:"context-api-v1",raw_version:RAW_VERSION,worker,request_id:rid,generated_at:isoNow(now)};
+    if (url.pathname === "/v1/context/raw") {
+      try { return json({...head,sources:await latestRaw(env,now)}); }
+      catch { return json({ok:false,error:"store_unavailable"},503); }
+    }
+    const m = url.pathname.match(/^\/v1\/context\/raw\/([a-z0-9_]+)\/history$/);
+    if (!m || !Object.hasOwn(RAW_SOURCES,m[1])) return json({ok:false,error:"not_found"},404);
+    const from = Number(url.searchParams.get("from")), to = Number(url.searchParams.get("to") || now);
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from <= 0 || to < from || to-from > MAX_FRED_DAYS*86400000) return json({ok:false,error:"invalid_request"},400);
+    try {
+      const got = await rawHistory(env,m[1],from,to,{now});
+      return json({...head,source:m[1],provider:RAW_SOURCES[m[1]].provider,rows:got.rows,next:got.next});
+    } catch (e) {
+      const code = e.name === "AbortError" ? "provider_timeout" : ["rate_limited","provider_unavailable"].includes(e.message) ? e.message : "provider_error";
+      return json({ok:false,error:code},code === "rate_limited" ? 429 : code === "provider_timeout" ? 504 : code === "provider_unavailable" ? 503 : 502);
+    }
   }
 
   const fred = url.pathname.match(/^\/v1\/context\/fred\/series\/([A-Z0-9]+)\/observations$/);

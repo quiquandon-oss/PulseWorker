@@ -139,7 +139,7 @@ describe("CryptoPredict X context API", () => {
     const allowed = ["raw_api_allowed","metadata_only","private_only","disabled","excluded","derived_excluded"];
     expect(__test.V1_CATALOG.every(x => allowed.includes(x.policy))).toBe(true);
     expect(new Set(__test.V1_CATALOG.map(x => x.source_id)).size).toBe(__test.V1_CATALOG.length);
-    expect(__test.V1_CATALOG.find(x => x.source_id === "fng").policy).toBe("excluded");
+    expect(__test.V1_CATALOG.find(x => x.source_id === "fng").policy).toBe("raw_api_allowed");
     expect(__test.V1_CATALOG.find(x => x.source_id === "v1_composite").policy).toBe("derived_excluded");
     expect(__test.V1_CATALOG.find(x => x.source_id === "global").policy).toBe("raw_api_allowed");
     expect(__test.V1_CATALOG.find(x => x.source_id === "global").licence_class).toBe("personal_use_only_attribution_required");
@@ -158,12 +158,12 @@ describe("CryptoPredict X context API", () => {
     const unauth = await handleCryptoPredictContextApi(req("/v1/context/health","Bearer wrong"),noLimiter,"pulseworker-v1");
     expect(unauth.status).toBe(401);
   });
-  it("excludes Fear & Greed and sentiment from both catalogues", async () => {
+  it("allows Fear & Greed from V1 (owner, 24 Dec 2026) and still excludes scores and derived outputs", async () => {
     for (const w of ["pulseworker-v1","pulseworker-v2"]) {
       const body = await (await handleCryptoPredictContextApi(req("/v1/context/sources"),env,w)).json();
       const fng = body.sources.find(x=>x.source_id==="fng");
-      if (fng) expect(fng.policy).toBe("excluded");
-      expect(body.sources.every(x=>x.policy!=="raw_api_allowed" || ["FRED","CoinGecko"].includes(x.provider))).toBe(true);
+      if (fng) expect(fng.policy).toBe(w === "pulseworker-v1" ? "raw_api_allowed" : "excluded");
+      expect(body.sources.every(x=>x.policy!=="raw_api_allowed" || x.kind !== "derived")).toBe(true);
     }
   });
 });

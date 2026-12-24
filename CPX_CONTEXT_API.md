@@ -1,6 +1,7 @@
-# CryptoPredict X raw-context API
+# CryptoPredict X context API
 
-This Worker exposes a narrow read-only interface for the approved raw provider exception. It is not a general PulseWorker API.
+Private, read-only access for CryptoPredict X to the raw data of every V1 and V2 source.
+Owner decision, 24 Dec 2026: all V1 and V2 sources can be reused raw. V1/V2 scores and forecasts cannot.
 
 ## Authentication
 
@@ -17,29 +18,31 @@ Use a unique random token of at least 32 characters for each Worker. Do not reus
 |---|---|---:|---:|
 | GET | `/v1/context/health` | yes | yes |
 | GET | `/v1/context/sources` | yes | yes |
+| GET | `/v1/context/raw` | yes | no (V1 serves both) |
+| GET | `/v1/context/raw/{id}/history?from=<ms>&to=<ms>` | yes | no (V1 serves both) |
 | GET | `/v1/context/fred/series/{series}/observations?observation_start=YYYY-MM-DD&observation_end=YYYY-MM-DD` | DGS10, NASDAQCOM, SP500 | DGS2, DGS10 |
 | GET | `/v1/context/coingecko/global` | yes | no |
 | GET | `/v1/context/coingecko/markets?ids=bitcoin,ethereum,solana,chainlink,hyperliquid&vs_currency=usd` | yes | no |
 | GET | `/v1/context/coingecko/coins/{coin_id}/market-chart?vs_currency=usd&days=1|7|14|30` | yes | no |
 
-The sources route lists the full inventoried source register, including sources that are disabled, private-only, restricted, metadata-only, or derived/excluded. Listing a source does not authorise its payload transfer.
+## Raw sources (`/v1/context/raw`, code in `cpx-raw.js`)
 
+- **Taken before scoring.** The hourly V1 run already calls the providers. The value is copied there before V1 makes a
+  score from it, and saved in the table `cpx_raw_snapshots` (created on the first run, kept 200 days). There are no extra
+  provider calls. The V1 score does not change. If V1 cannot score a value, the raw value is still saved.
+- **V2 sources** (OKX, Deribit, press feeds, MicroStrategy 8-K, CoinMarketCap, 2-year yield) are read from the tables
+  that V2 fills, because V1 and V2 use one database.
+- **Every source has one status: `ok` or `stale`.** `stale` comes with a short reason: old data, failed reads, no data,
+  or no collector.
+- **Foufi** gives the title, the AI summary and the up/down opinion, by owner decision.
+- **Never served:** V1/V2 scores, composites, risk regime, forecasts.
 
-## Source policy — applies to the complete V1 and V2 catalogues
+`history` rows are `{ t, observed_at, values }`. `t` is the first time the value was usable. Use only rows with `t` at or
+before the forecast time. Long ranges come in windows: call again with `from = next` until `next` is null. A row can repeat at a window edge. Hourly snapshots are served every 6 hours.
+Rules for `t`: a FRED value on the next weekday at 23:00 UTC; a US stock close at 22:00 UTC; an hourly candle when it
+closes; Foufi and press items when the Worker processed them.
 
-This policy governs transfer of source data into CryptoPredict X. It applies to every inventoried non-sentiment source, whether or not that source currently has an API route. Each catalogue entry must retain source identity, family, raw/derived classification, policy disposition, cadence, freshness state, timestamp semantics, configuration state, availability, licence class and schema version.
-
-**Sentiment is excluded from this CryptoPredict X transfer policy.** This does not disable or change existing sentiment collection or processing inside PulseWorker or PulseWorkerV2. Sentiment feeds and sentiment-derived outputs must not be exposed through these CryptoPredict X context APIs. Keep only the minimum catalogue marker needed to document that boundary.
-
-For every other source, apply one explicit disposition:
-- `raw_api_allowed`: raw provider payload may be relayed only when the exact endpoint, fields, access method, terms/licence, limits and timestamp semantics have been verified and the source is explicitly approved.
-- `metadata_only`: catalogue/source identity metadata only; this does not permit transferring feed bodies, filings, transcripts or provider payloads.
-- `private_only`: raw data and derived features remain in the designated private research repository; never copy raw rows to the public repository or public ledger.
-- `disabled`: do not retrieve until the documented technical and governance blockers are resolved and the source is explicitly enabled.
-- `excluded`: do not retrieve or redistribute into CryptoPredict X because of a project decision or rights restriction.
-- `derived_excluded`: do not transfer processed scores, weights, classifications, regimes, summaries, model outputs, forecasts or learning products as source data.
-
-A source being inventoried, publicly reachable, or technically accessible is not approval to ingest it. Do not broaden API routes or change a source's disposition without source-specific verification and the required owner approval. Preserve provider observation/publication time separately from retrieval time; never invent timestamps or convert a metadata-only source into a raw-data feed.
+ETF flows are not in this route. CryptoPredict X already collects them itself.
 
 ## Provider attribution and use limits
 
@@ -52,7 +55,7 @@ If the product's audience or use changes from the owner's private personal use, 
 
 ## Data boundary
 
-Only raw FRED and CoinGecko provider responses are returned. The API does not read D1 and does not expose sentiment/composite scores, source weights, risk regime, GLM, event classifications, forecasts, learning outputs, CMC payloads, ETF rows, news full text, transcripts, or SoSoValue.
+V1/V2 scores, source weights, risk regime, GLM outputs, event classifications, forecasts and learning outputs are never served.
 
 FRED observations preserve provider `date` and `value`, including `"."` missing markers. FRED is date-only; no intraday publication time is fabricated. CoinGecko market-chart arrays preserve provider millisecond timestamps. All envelopes include retrieval time separately from provider time semantics.
 
@@ -64,4 +67,4 @@ FRED observations preserve provider `date` and `value`, including `"."` missing 
 - Responses are `no-store`; upstream error bodies are never returned.
 - Upstream 429 is returned as 429 with Retry-After when supplied.
 - Current 60/minute limit is per Worker isolate and is only a safety ceiling. A platform-level rate-limit control must be configured and verified before production deployment.
-- No deployment or secret provisioning is included in this PR.
+- Merging to `main` deploys the Worker. No secret changes.

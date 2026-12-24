@@ -1,4 +1,5 @@
 import { handleCryptoPredictContextApi } from './cpx-context-api.js';
+import { CAPTURE, rawTap, storeRaw } from './cpx-raw.js';
 // worker.js — Cloudflare Worker backend for CryptoPulse, exclusively.
 // Rebuilt clean: every route below is one CryptoPulse's index.html actually
 // calls (verified by grepping PULSE_WORKER_URL usage in the live app). Nothing
@@ -1879,7 +1880,9 @@ async function scompFetch(url, init = {}, { timeoutMs = SCOMP_TIMEOUT_MS, retrie
 
 // Collects every source once. Returns { slotTs, observations: [{ source_id, status, score, observed_at, fetched_at,
 // latency_ms, attempts, error }] }. Never throws for a source failure: it is recorded instead.
-async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, sleep } = {}) {
+// `raw` (optional, cpx-raw.js) receives each provider value BEFORE it is scored, for CryptoPredict X. It never changes the scores.
+async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, sleep, raw = null } = {}) {
+  const tap = (fn) => { if (raw) { try { fn(raw.tap, raw.capture); } catch (e) { console.error('Raw capture failed:', e.message); } } };
   const slotTs = Math.floor(now / SCOMP_H) * SCOMP_H;
   const opts = { fetchImpl, ...(sleep ? { sleep } : {}) };
   const obs = {};
@@ -1908,6 +1911,7 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
       const assets = {};
       (meta?.universe || []).forEach((u, i) => { if (SCOMP_HL_ASSETS.includes(u.name)) assets[u.name] = ctxs[i]; });
       const b = assets.BTC; if (b) { const m = parseFloat(b.markPx), p = parseFloat(b.prevDayPx); if (Number.isFinite(m) && p) btcChg = (m - p) / p * 100; }
+      tap((t, c) => { for (const [id, v] of Object.entries(c.hlFunding(assets))) t(id, v); });
       return { ...each(['funding', 'longshort', 'hypefunding'], id => ({ score: scompScorers[id](assets), observed_at: now })), __attempts: res.attempts };
     }),
     run(['fng'], async () => {
@@ -1915,6 +1919,7 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
       const d = (await res.json())?.data?.[0];
       const v = parseInt(d?.value, 10), ts = parseInt(d?.timestamp, 10) * 1000;
       if (!Number.isFinite(v)) throw new Error('alternative.me: no value');
+      if (Number.isFinite(ts)) tap((t, c) => t('fng', c.fng(d), ts));
       if (!Number.isFinite(ts)) return { fng: new Error('alternative.me: no publisher timestamp'), __attempts: res.attempts };
       if (now - ts > SCOMP_SOURCE_REGISTRY.fng.maxAgeMs) return { fng: { status: 'stale', score: null, observed_at: ts, error: `published ${((now - ts) / SCOMP_H).toFixed(1)} h ago` }, __attempts: res.attempts };
       return { fng: { score: v, observed_at: ts }, __attempts: res.attempts };
@@ -1933,6 +1938,7 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
       // collector's normal retry policy.
       const res = await scompFetch('https://api.coingecko.com/api/v3/global', { headers }, { ...opts, retries: 0 });
       const j = await res.json();
+      tap((t, c) => t('global', c.global(j?.data), Number.isFinite(j?.data?.updated_at) ? j.data.updated_at * 1000 : now));
       if (!j?.data || typeof j.data.market_cap_change_percentage_24h_usd !== 'number') {
         throw new Error('CoinGecko global: invalid response schema (market_cap_change_percentage_24h_usd missing)');
       }
@@ -1942,7 +1948,9 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
     }),
     run(['onchain'], async () => {
       const res = await scompFetch('https://mempool.space/api/v1/difficulty-adjustment', {}, opts);
-      return { onchain: { score: scompScorers.onchain(await res.json()), observed_at: now }, __attempts: res.attempts };
+      const j = await res.json();
+      tap((t, c) => t('onchain', c.onchain(j)));
+      return { onchain: { score: scompScorers.onchain(j), observed_at: now }, __attempts: res.attempts };
     }),
     ...Object.entries(SCOMP_NEWS_FEEDS).map(([id, feeds]) => run([id], async () => {
       const results = await Promise.allSettled(feeds.map(async f => parseRssTitles(await (await scompFetch(f.url, {}, opts)).text(), f.name)));
@@ -1951,6 +1959,7 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
       for (let i = 0; i < Math.max(0, ...per.map(a => a.length)); i++) per.forEach(a => { if (a[i]) merged.push(a[i]); });
       const titles = merged.slice(0, 15).map(a => a.title).filter(t => t && t.trim());
       if (!titles.length) throw new Error('no headlines: ' + results.map(r => r.reason?.message).filter(Boolean).join('; '));
+      tap((t, c) => t(id, c.titles(titles)));
       return { [id]: { score: scompScoreHeadlineBatch(titles), observed_at: now } };
     })),
     run(['hloi'], async () => {
@@ -1985,6 +1994,7 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
       const date = Date.parse(o[0].date + 'T00:00:00Z');
       if (!Number.isFinite(date)) throw new Error('FRED: latest publisher date is invalid');
       if (date > now + 5 * 60000) throw new Error('FRED: publisher date is in the future');
+      tap((t, c) => t(id, c.fred(o), date));
       // FRED daily series are published on business days. Five calendar days
       // allows normal weekends/holidays while still flagging a stalled feed.
       if (now - date > 5 * 24 * SCOMP_H) {
@@ -1998,10 +2008,12 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
       settled.forEach((r, i) => { quotes[SCOMP_NINE_MAG[i]] = r.status === 'fulfilled' ? r.value : { error: String(r.reason?.message || r.reason) }; });
       if (!Object.values(quotes).some(q => !q.error)) throw new Error('no usable 9 Magnificent quote: ' + settled.map(r => r.reason?.message).filter(Boolean).slice(0, 3).join('; '));
       const times = Object.values(quotes).filter(q => !q.error && q.observedAt != null).map(q => q.observedAt);
+      tap((t, c) => t('ninemag', c.yahoo(quotes), times.length ? Math.min(...times) : now));
       return { ninemag: { score: scompScorers.ninemag(quotes, now), observed_at: times.length ? Math.min(...times) : null } };
     }),
     run(['strc'], async () => {
       const q = await scompYahooQuote('STRC', opts);
+      tap((t, c) => t('strc', c.yahoo({ STRC: q }), q.observedAt));
       return { strc: { score: scompScorers.strc(q.price), observed_at: q.observedAt }, __attempts: q.attempts };
     }),
     run(['sosovalue'], async () => {
@@ -2017,6 +2029,7 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
     const res = await hlPost({ type: 'metaAndAssetCtxs', dex: 'xyz' });
     const [meta, ctxs] = await res.json();
     const xyz = {}; (meta?.universe || []).forEach((u, i) => { xyz[u.name] = ctxs[i]; });
+    tap((t, c) => { for (const [id, v] of Object.entries(c.xyz(xyz))) t(id, v); });
     const eq = ['nasdaq', 'sp500'].map(k => obs[k]?.status === 'ok' ? obs[k].score : null).filter(v => v != null);
     const equitiesScore = eq.length ? eq.reduce((a, b) => a + b, 0) / eq.length : null;
     return { ...each(['gold', 'oil', 'usd'], id => ({ score: id === 'gold' ? scompScorers.gold(xyz, { btcChg, equitiesScore }) : scompScorers[id](xyz), observed_at: now })), __attempts: res.attempts };
@@ -2048,8 +2061,8 @@ function buildServerComposite(collected, weights = SENTIMENT_DEFAULT_WEIGHTS, no
 }
 
 // One hourly run. Idempotent per hour slot: a re-run of the same slot writes nothing (INSERT OR IGNORE on keys).
-async function runServerComposite(env, { now = Date.now(), fetchImpl = fetch, sleep } = {}) {
-  const collected = await collectServerSources(env, { now, fetchImpl, sleep });
+async function runServerComposite(env, { now = Date.now(), fetchImpl = fetch, sleep, raw = null } = {}) {
+  const collected = await collectServerSources(env, { now, fetchImpl, sleep, raw });
   const c = buildServerComposite(collected, SENTIMENT_DEFAULT_WEIGHTS, now);
   const stmts = collected.observations.map(o => env.DB.prepare(
     `INSERT OR IGNORE INTO server_source_observations (slot_ts, source_id, status, score, observed_at, fetched_at, latency_ms, attempts, error, collector_version)
@@ -2212,7 +2225,12 @@ export default {
       ctx.waitUntil(computeRiskRegimeReading(env).catch(e => console.error('Risk Regime Shock reading failed:', e.message)));
       ctx.waitUntil(snapshotResearchSources(env).catch(e => console.error('Research source snapshots failed:', e.message)));
       // Server-side V1 composite (scomp-v1): inert unless the owner sets SERVER_COMPOSITE = "1".
-      if (env.SERVER_COMPOSITE === '1') ctx.waitUntil(runServerComposite(env).catch(e => console.error('Server composite failed:', e.message)));
+      // The same provider calls also feed the CryptoPredict X raw store (cpx-raw.js), taken before scoring and saved even
+      // when the composite is off or fails.
+      const rawNow = Date.now(), { tap: rawTapFn, rows: rawRows } = rawTap(rawNow), raw = { tap: rawTapFn, capture: CAPTURE };
+      ctx.waitUntil((env.SERVER_COMPOSITE === '1' ? runServerComposite(env, { now: rawNow, raw }) : collectServerSources(env, { now: rawNow, raw }))
+        .catch(e => console.error('Server composite failed:', e.message))
+        .then(() => storeRaw(env, rawRows, rawNow)).catch(e => console.error('Raw source store failed:', e.message)));
     } else {
       ctx.waitUntil(runTechnicalEvaluation(env));
       // Once a day (06:00 tick of "0 6,18 * * *"): shadow weight proposal.
@@ -2230,7 +2248,7 @@ export default {
       'Access-Control-Allow-Headers': 'Content-Type, X-App-Secret, X-History-Token',
     };
 
-    // CryptoPredict X: isolated, authenticated raw-provider context API (no D1 or derived outputs).
+    // CryptoPredict X: authenticated read-only context API (raw sources, no scores or forecasts).
     const cpxContextRoute = await handleCryptoPredictContextApi(request, env, "pulseworker-v1");
     if (cpxContextRoute) return cpxContextRoute;
 
