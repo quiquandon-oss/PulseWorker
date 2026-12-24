@@ -3,7 +3,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { extractFunctions } from './helpers/extract.js';
-import { CAPTURE, FRED_HEADERS, RAW_SOURCES, fredKnownAt, fredReadDue, lastFredReads, latestRaw, rawHistory, rawTap, storeRaw } from '../cpx-raw.js';
+import { CAPTURE, FED_MEETINGS, FRED_HEADERS, RAW_SOURCES, collectExtra, fredKnownAt, fredReadDue, lastFredReads, latestRaw, newYorkTime, rawHistory, rawTap, storeRaw } from '../cpx-raw.js';
 import { handleCryptoPredictContextApi } from '../cpx-context-api.js';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
@@ -37,7 +37,7 @@ function db() {
   return { d, DB: { prepare, batch: async (l) => { for (const s of l) await s.run(); } } };
 }
 const run = async (fetchImpl, now = NOW) => { const t = rawTap(now); const out = await collect({ DB: { prepare: () => ({ all: async () => ({ results: [] }) }) }, FRED_API_KEY: 'k' }, { now, fetchImpl, sleep: async () => {}, raw: { tap: t.tap, capture: CAPTURE } }); return { rows: t.rows, out }; };
-const SNAP = Object.entries(RAW_SOURCES).filter(([, s]) => s.store === 'snap').map(([id]) => id);
+const SNAP = Object.entries(RAW_SOURCES).filter(([, s]) => s.store === 'snap' && !s.extra).map(([id]) => id);
 
 describe('capture before scoring', () => {
   it('takes the raw value of every hourly source and no score', async () => {
@@ -229,5 +229,82 @@ describe('FRED: three planned reads a day, the stored value in between', () => {
     const status = async (now) => (await latestRaw(env, now)).find((x) => x.id === 'nasdaq');
     expect((await status(at(23, 17))).status).toBe('ok');
     expect(await status(at(23, 21))).toMatchObject({ status: 'stale', reason: 'Last reads failed' });
+  });
+});
+
+describe('sources for CryptoPredict X only', () => {
+  const DAY = 24 * H, day = (n) => new Date(Math.floor(NOW / DAY) * DAY + n * DAY).toISOString().slice(0, 10), EXTRA = Object.keys(RAW_SOURCES).filter((id) => RAW_SOURCES[id].extra);
+  const series = (url) => new URL(url).searchParams.get('series_id');
+  // NOW is Thursday 24 Dec 2026, 08:05 UTC.
+  const FREDS = { VIXCLS: [[-2, '20'], [-1, '30']], BAMLH0A0HYM2: [[-2, '3.1'], [-1, '9']], WALCL: [[-15, '6000000'], [-8, '6500000'], [-1, '9000000']],
+    WDTGAL: [[-15, '800000'], [-8, '900000'], [-1, '1']], RRPONTSYD: [[-16, '10'], [-9, '20'], [-8, '.'], [-1, '1']] };
+  const provider = (over = {}) => { const urls = []; const f = async (url) => { urls.push(url);
+    for (const k of Object.keys(over)) if (url.includes(k)) return over[k](url);
+    if (url.includes('series/observations')) return json({ observations: FREDS[series(url)].map(([n, value]) => ({ date: day(n), value })) });
+    if (url.includes('release_id=10&')) return json({ release_dates: [{ date: '2026-12-10' }, { date: '2027-01-13' }] });
+    if (url.includes('release_id=50&')) return json({ release_dates: [{ date: '2026-12-04' }, { date: '2027-01-08' }] });
+    if (url.includes('llama')) return json([-2, -1, 0].map((n) => ({ date: String((Math.floor(NOW / DAY) + n) * 86400), totalCirculating: { peggedUSD: 69e9 + n } })));
+    throw new Error('unexpected ' + url); }; f.urls = urls; return f; };
+  const env = () => ({ ...db(), FRED_API_KEY: 'k' });
+  const state = async (e, now = NOW + 60000) => Object.fromEntries((await latestRaw(e, now)).map((s) => [s.id, s]));
+
+  it('stores only values that were usable at the time of the read', async () => {
+    const e = env(); expect(await collectExtra(e, { now: NOW, fetchImpl: provider() })).toBe(5);
+    const s = await state(e);
+    for (const id of EXTRA) expect([id, s[id].status]).toEqual([id, 'ok']);
+    expect(s.vix.values.value).toBe(20);                    // Tuesday; the value of Wednesday counts from today 23:00 UTC
+    expect(s.credit_stress.values.value).toBe(3.1);
+    expect(s.dollar_liquidity).toMatchObject({ observed_at: Date.parse(day(-8)), values: { value: 6500 - 900 - 20, reverse_repo: 20 } });
+    expect(s.usdc_supply.values.value).toBe(69e9 - 1);      // yesterday, usable since 02:00 UTC
+    expect(s.econ_calendar.values).toEqual({ events_24h: 0, cpi: 0, jobs: 0, fed: 0 });
+  });
+  it('gives each history row the time from which it was usable', async () => {
+    const e = env(), at = async (id, now) => (await rawHistory(e, id, now - 30 * DAY, now, { fetchImpl: provider(), now })).rows.at(-1);
+    const today = Math.floor(NOW / DAY) * DAY;
+    expect((await at('vix', today + 23 * H)).values.value).toBe(30);
+    expect((await at('usdc_supply', today + 2 * H - 1)).observed_at).toBe(today - 2 * DAY);
+    expect((await at('usdc_supply', today + 2 * H)).observed_at).toBe(today - DAY);
+    expect((await at('dollar_liquidity', today + 2 * DAY - 1)).observed_at).toBe(today - 8 * DAY);
+    expect((await at('dollar_liquidity', today + 2 * DAY)).observed_at).toBe(today - DAY);   // Wednesday, from Saturday 00:00
+  });
+  it('counts the announcements of the next 24 hours, in New York time', async () => {
+    const rows = (await rawHistory(env(), 'econ_calendar', Date.UTC(2026, 11, 1), NOW, { fetchImpl: provider(), now: NOW })).rows;
+    const n = Object.fromEntries(rows.map((r) => [new Date(r.t).toISOString().slice(5, 13), r.values]));
+    expect(n['12-09T12']).toEqual({ events_24h: 1, cpi: 0, jobs: 0, fed: 1 });       // Fed: 9 Dec 19:00 UTC. CPI: 10 Dec 13:30 UTC
+    expect(n['12-09T18']).toEqual({ events_24h: 2, cpi: 1, jobs: 0, fed: 1 });
+    expect(n['12-10T00']).toEqual({ events_24h: 1, cpi: 1, jobs: 0, fed: 0 });
+    expect(n['12-10T18'].events_24h).toBe(0);
+    expect(rows.at(-1).t).toBe(Date.UTC(2026, 11, 24, 6));
+    expect(newYorkTime('2026-12-10', 8, 30)).toBe(Date.UTC(2026, 11, 10, 13, 30));
+    expect(newYorkTime('2026-07-29', 14, 0)).toBe(Date.UTC(2026, 6, 29, 18));
+  });
+  it('the calendar is an error, never "no event", when a list has no later date', async () => {
+    const e = env(), short = provider({ 'release_id=10&': () => json({ release_dates: [{ date: '2026-12-10' }] }) });
+    await expect(rawHistory(e, 'econ_calendar', NOW - 9 * DAY, NOW, { fetchImpl: short, now: NOW })).rejects.toThrow('provider_error');
+    const late = Date.parse(FED_MEETINGS.at(-1)) + DAY, ok = provider({ release_id: () => json({ release_dates: [{ date: '2029-01-01' }] }) });
+    await expect(rawHistory(e, 'econ_calendar', late - 9 * DAY, late, { fetchImpl: ok, now: late })).rejects.toThrow('provider_error');
+  });
+  it('one failed source does not stop the others, is tried again, and never logs the key', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const e = env(), refused = provider({ VIXCLS: () => json({}, 403), llama: (url) => { throw new Error('secret in ' + url); } });
+    expect(await collectExtra(e, { now: NOW, fetchImpl: refused })).toBe(3);
+    expect((await state(e)).vix).toMatchObject({ status: 'stale', reason: 'No data yet' });
+    expect(err.mock.calls.map((c) => c.join(' ')).sort()).toEqual(['Raw source usdc_supply failed: no answer', 'Raw source vix failed: provider_error']);
+    const again = provider(); await collectExtra(e, { now: NOW + H, fetchImpl: again });
+    expect(again.urls.length).toBe(2);
+    err.mockRestore();
+  });
+  it('reads each source three times in 24 hours, and turns stale when reads keep failing', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const e = env(); await collectExtra(e, { now: NOW, fetchImpl: provider() });
+    const f = provider(); for (let h = 1; h <= 24; h++) await collectExtra(e, { now: NOW + h * H, fetchImpl: f });
+    expect(f.urls.filter((u) => u.includes('VIXCLS')).length).toBe(3);
+    const down = provider({ http: () => json({}, 500) }); for (let h = 25; h <= 48; h++) await collectExtra(e, { now: NOW + h * H, fetchImpl: down });
+    const s = await state(e, NOW + 48 * H); for (const id of EXTRA) expect([id, s[id].status]).toEqual([id, 'stale']);
+    err.mockRestore();
+  });
+  it('is not part of the V1 score', async () => {
+    const { rows, out } = await run(net());
+    for (const id of EXTRA) { expect(rows.has(id)).toBe(false); expect(out.observations.some((o) => o.source_id === id)).toBe(false); }
   });
 });
