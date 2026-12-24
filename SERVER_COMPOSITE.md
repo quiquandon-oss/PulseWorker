@@ -20,7 +20,7 @@
 | hloi, riskregime, foufi | 4, 4, 6 | **yes** (this Worker's own tables) | Internal. |
 | fng, global, onchain | 14, 6, 8 | **yes** (alternative.me, CoinGecko, mempool.space) | **Not demonstrated:** the page calls these hosts directly, not through the Worker, and the sandbox blocks them. CoinGecko answered only 124 / 206 times even from the browser (rate limits). The collector supports an optional Demo API key to avoid reliance on shared keyless egress. |
 | yield10y, nasdaq, sp500 | 5, 6, 6 | only with the `FRED_API_KEY` secret | FRED is reached through `/macro-proxy` (202–204 / 206). Server-side collection needs the secret. |
-| sosovalue | 15 | only with the `SOSO_API_KEY` secret | Not demonstrated from Cloudflare (the page calls it directly). |
+| sosovalue (news sentiment) | 15 | only with the `SOSO_API_KEY` secret | Not demonstrated from Cloudflare (the page calls it directly). This is a news source, not ETF-flow data. |
 | etfflows | 10 | **not ported** | Depends on the browser ETF panel logic. |
 
 **Base-weight coverage** (total 190):
@@ -137,3 +137,23 @@ evidenced. The first 24 h will show whether fng, global and onchain reach it.
 - **Subrequests:** about 15 per hourly run.
 - **D1 writes:** 24 per run (23 observations and 1 reading), about 576 a day against the free 100,000 a day.
 - **CPU:** headline scoring tokenises each headline instead of running about 120 regexes per headline.
+
+
+## QUI-51 ETF-flow integration boundary
+
+`etfflows` is distinct from the `sosovalue` news-sentiment source above. The legacy browser ETF panel requests BTC, ETH, SOL and LINK aggregate daily flows, but the historical A1 source score consumes **BTC only**. Its exact score transform is now captured in `lib/sosovalue-etf.js` and covered by deterministic tests.
+
+**Current implementation status:** parser and pure BTC score transform only. No provider fetcher, API credential, Worker route, scheduled collector, D1 persistence, migration, historical backfill or production activation is included.
+
+**Compliance gate:** current SoSoValue terms prohibit bulk collection/storage and API proxy/gateway forwarding without prior written permission. Therefore this repository must continue to report `etfflows` as unavailable in the server composite until the permitted use is confirmed in writing. The `SOSO_API_KEY` binding documented above applies to the separate news-sentiment source; it does not authorise ETF-flow collection.
+
+**Data contract when a permitted path is established:**
+- Underlying: US spot BTC ETF aggregate daily net inflow.
+- Unit: USD; negative values are outflows; zero is a valid observation.
+- Publisher date: `yyyy-MM-dd` US trading date; weekends and market holidays are not missing observations.
+- Display-only symbols: ETH, SOL and LINK. They must not be added to the existing `etfflows` A1 score without a separate model decision.
+- Historical score: `round((tanh((latest_daily_usd / 1,000,000) / 100) + 1) * 50)`. Do not change calibration or source weights in this migration.
+- Missing, null, malformed, duplicate-date or stale values must remain unavailable; never convert them to zero or carry forward a previous score.
+- Fetch cadence, stale threshold, storage and display permissions remain undecided until provider terms are confirmed in writing.
+
+The pure parser and score transform are safe to test against synthetic fixtures. Live API calls, central caching, server persistence, public proxying and redistribution remain blocked by the terms gate.
