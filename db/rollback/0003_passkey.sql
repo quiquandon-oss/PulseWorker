@@ -2,3 +2,4 @@
 DROP TABLE IF EXISTS passkey_sessions;
 DROP TABLE IF EXISTS passkey_challenges;
 DROP TABLE IF EXISTS passkeys;
+DROP TABLE IF EXISTS passkey_codes;

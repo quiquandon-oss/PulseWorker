@@ -16,11 +16,12 @@ const call = (path, { body, token, origin = ORIGIN, method = 'POST', now = NOW }
 const answer = async (r) => ({ status: r.status, ...(await r.json()) });
 const der = (raw) => { const int = (n) => { let b = [...n]; while (b.length > 1 && b[0] === 0) b.shift(); if (b[0] & 128) b.unshift(0); return [2, b.length, ...b]; }; const x = [...int(raw.slice(0, 32)), ...int(raw.slice(32))]; return Uint8Array.from([48, x.length, ...x]); };
 const ID = Buffer.from('invented-passkey-id');
+const cose = async (k) => { const p = Buffer.from(await crypto.subtle.exportKey('raw', k.publicKey)); return Buffer.concat([Buffer.from([0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 0x20]), p.subarray(1, 33), Buffer.from([0x22, 0x58, 0x20]), p.subarray(33)]); };
 // What a phone sends. `o` changes one part, to test each check.
 async function device(type, o = {}) {
   const challenge = o.challenge ?? (await answer(await call('/passkey/options', { now: o.asked ?? NOW }))).challenge;
   const clientData = Buffer.from(JSON.stringify({ type, challenge, origin: o.origin ?? ORIGIN, crossOrigin: o.cross ?? false }));
-  const create = type === 'webauthn.create', extra = create ? Buffer.concat([Buffer.alloc(16), Buffer.from([0, ID.length]), ID]) : Buffer.alloc(0);
+  const create = type === 'webauthn.create', extra = create ? Buffer.concat([Buffer.alloc(16), Buffer.from([0, ID.length]), ID, o.cose ?? await cose(o.inside ?? pair)]) : Buffer.alloc(0);
   const authData = Buffer.concat([await sha(Buffer.from(o.site ?? RP_ID)), Buffer.from([o.flags ?? (create ? 69 : 5), 0, 0, 0, 0]), extra]);
   const raw = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, (o.pair ?? pair).privateKey, Buffer.concat([authData, await sha(clientData)])));
   return { id: b64(o.id ?? ID), clientData: b64(clientData), authData: b64(authData), signature: b64(der(raw)), ...(create ? { publicKey: spki, code: o.code ?? CODE } : {}) };
@@ -32,7 +33,7 @@ const newPair = () => crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-
 beforeEach(async () => {
   db = new DatabaseSync(':memory:'); db.exec(readFileSync(new URL('../db/migrations/0003_passkey.sql', import.meta.url), 'utf8'));
   pair = await newPair(); spki = b64(await crypto.subtle.exportKey('spki', pair.publicKey));
-  env = { DB: d1(db), PASSKEY_LOCK: '1', PASSKEY_SETUP_CODE: CODE };
+  env = { DB: d1(db), PASSKEY_LOCK: '1', PASSKEY_SETUP_CODE: CODE, CPX_RATE_LIMITER: { limit: async () => ({ success: true }) } };
 });
 
 describe('the lock', () => {
@@ -71,6 +72,23 @@ describe('adding a passkey', () => {
     env.PASSKEY_SETUP_CODE = undefined; expect((await register()).error).toBe('setup_closed');
     env.PASSKEY_SETUP_CODE = 'short'; expect((await register({ code: 'short' })).error).toBe('setup_closed');
     expect(db.prepare('SELECT COUNT(*) n FROM passkeys').get().n).toBe(0);
+  });
+  it('accepts only the key inside the signed data of the device', async () => {
+    const good = await cose(pair), p384 = Buffer.from(good); p384[6] = 2;
+    for (const o of [{ inside: await newPair() }, { cose: Buffer.alloc(0) }, { cose: good.subarray(0, 76) }, { cose: p384 }]) expect((await register(o)).error).toBe('bad_key');
+    expect(db.prepare('SELECT COUNT(*) n FROM passkeys').get().n).toBe(0); expect((await register()).ok).toBe(true);
+  });
+  it('uses a setup code one time only, also for two tries at the same moment', async () => {
+    const body = [await device('webauthn.create'), await device('webauthn.create', { id: ID })];
+    const r = await Promise.all(body.map(async (b) => answer(await call('/passkey/register', { body: b }))));
+    expect(r.filter((x) => x.ok)).toHaveLength(1); expect((await register()).error).toBe('code_used');
+    expect(db.prepare('SELECT COUNT(*) n FROM passkeys').get().n).toBe(1); expect(JSON.stringify(db.prepare('SELECT * FROM passkey_codes').all())).not.toContain(CODE);
+    env.PASSKEY_SETUP_CODE = 'another-invented-setup-code'; expect((await register({ code: CODE })).error).toBe('wrong_code');
+    expect(db.prepare('SELECT COUNT(*) n FROM passkeys').get().n).toBe(1);
+  });
+  it('is closed without a rate limit', async () => {
+    env.CPX_RATE_LIMITER = undefined; expect((await call('/passkey/options')).status).toBe(503); expect((await call('/passkey/login')).status).toBe(503);
+    env.CPX_RATE_LIMITER = { limit: async () => ({ success: false }) }; expect((await call('/passkey/register')).status).toBe(429);
   });
   it('keeps no token and no private data in the database', async () => {
     const { token } = await register();

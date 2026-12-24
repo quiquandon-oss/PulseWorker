@@ -1,7 +1,7 @@
 // Passkey login for the private routes of V1: the purchase list and the portfolio value (owner decision 79, 24 Dec 2026).
 // The passkey stays in the owner's Google account. This Worker keeps only its public key.
 // PASSKEY_LOCK "1" closes the private routes. PASSKEY_SETUP_CODE (secret, 20 characters or more) lets the owner add a passkey;
-// delete it after use. Without the code no passkey can be added.
+// each code works one time only, also when nobody deletes it. Without a new code no passkey can be added.
 export const ORIGIN = 'https://quiquandon-oss.github.io', RP_ID = 'quiquandon-oss.github.io';
 export const PRIVATE_ROUTES = ['/txs-backup', '/portfolio-log', '/portfolio-history'];
 const CHALLENGE_MS = 5 * 60000, SESSION_MS = 30 * 86400000, MAX_BODY = 8192, MAX_PASSKEYS = 5;
@@ -30,6 +30,13 @@ function rawSignature(der) {
   }
   if (p !== der.length) throw new Error('bad_signature');
   return out;
+}
+// The public key inside the signed data of the device: COSE, ES256 on P-256, always 77 bytes in this order.
+const COSE = [[0, [0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 0x20]], [42, [0x22, 0x58, 0x20]]];
+const SPKI = [0x30, 0x59, 0x30, 0x13, 6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7, 3, 0x42, 0, 4];
+function deviceKey(cose) {
+  if (cose.length < 77 || !COSE.every(([at, part]) => part.every((v, i) => cose[at + i] === v))) throw new Error('bad_key');
+  return b64(Uint8Array.from([...SPKI, ...cose.slice(10, 42), ...cose.slice(45, 77)]));
 }
 const importKey = (spki) => crypto.subtle.importKey('spki', bytes(spki), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
 
@@ -68,10 +75,18 @@ const STEPS = {
     const auth = await checkAnswer(env, now, x, 'webauthn.create'), id = bytes(x.id), n = (auth[53] << 8) | auth[54];
     // The new passkey must be the one in the signed data of the device.
     if (!(auth[32] & 64) || id.length !== n || b64(auth.slice(55, 55 + n)) !== b64(id)) throw new Error('bad_data');
-    await importKey(x.publicKey);
+    const key = deviceKey(auth.slice(55 + n));
+    if (x.publicKey !== key) throw new Error('bad_key');
+    await importKey(key);
+    const codeHash = await hash('setup:' + code);
+    if (await env.DB.prepare('SELECT 1 AS used FROM passkey_codes WHERE code_hash = ?').bind(codeHash).first()) throw new Error('code_used');
     const { n: count } = await env.DB.prepare('SELECT COUNT(*) AS n FROM passkeys').first();
     if (count >= MAX_PASSKEYS) throw new Error('too_many_passkeys');
-    await env.DB.prepare('INSERT INTO passkeys (id, public_key, created) VALUES (?,?,?)').bind(b64(id), x.publicKey, now).run();
+    // Both or nothing. Two tries at the same moment: the second one breaks on the primary key of the code.
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO passkey_codes (code_hash, used) VALUES (?,?)').bind(codeHash, now),
+      env.DB.prepare('INSERT INTO passkeys (id, public_key, created) VALUES (?,?,?)').bind(b64(id), key, now),
+    ]);
     return newSession(env, now);
   },
   async login(env, now, x) {
@@ -112,7 +127,8 @@ export async function passkeyGate(request, env, now = Date.now()) {
   if (!Object.hasOwn(STEPS, step) || request.method !== 'POST') return reply(request, 404, { ok: false, error: 'not_found' });
   if (request.headers.get('Origin') !== ORIGIN) return reply(request, 403, { ok: false, error: 'wrong_page' });
   try {
-    if (env.CPX_RATE_LIMITER && !(await env.CPX_RATE_LIMITER.limit({ key: 'passkey' })).success) return reply(request, 429, { ok: false, error: 'try_later' });
+    if (!env.CPX_RATE_LIMITER) return reply(request, 503, { ok: false, error: 'login_unavailable' });
+    if (!(await env.CPX_RATE_LIMITER.limit({ key: 'passkey' })).success) return reply(request, 429, { ok: false, error: 'try_later' });
     const text = await request.text();
     if (text.length > MAX_BODY) throw new Error('bad_data');
     return reply(request, 200, { ok: true, ...await STEPS[step](env, now, text ? JSON.parse(text) : {}, tokenOf(request)) });
