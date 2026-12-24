@@ -291,8 +291,10 @@ describe('migration 0002 in isolation', () => {
 });
 
 describe('the collector is inert unless configured', () => {
-  it('the hourly cron runs it only when SERVER_COMPOSITE is "1", and nothing writes to history', () => {
-    expect(SRC).toContain("if (env.SERVER_COMPOSITE === '1') ctx.waitUntil(runServerComposite(env)");
+  it('the hourly cron stores the composite only when SERVER_COMPOSITE is "1", and nothing writes to history', () => {
+    // When it is off, only the raw capture runs (collectServerSources writes nothing itself).
+    expect(SRC).toContain("(env.SERVER_COMPOSITE === '1' ? runServerComposite(env, { now: rawNow, raw }) : collectServerSources(env, { now: rawNow, raw }))");
+    expect(SRC.split('runServerComposite(env').length - 1).toBe(2);   // the definition and this one call
     const block = between('// ═══ Server-side V1 sentiment collection', 'export default {');
     expect(block).not.toMatch(/INSERT[^`]*INTO history\b/);
   });
