@@ -1,5 +1,5 @@
 import { handleCryptoPredictContextApi } from './cpx-context-api.js';
-import { CAPTURE, rawTap, storeRaw } from './cpx-raw.js';
+import { CAPTURE, FRED_HEADERS, fredReadDue, lastFredReads, rawTap, storeRaw } from './cpx-raw.js';
 // worker.js — Cloudflare Worker backend for CryptoPulse, exclusively.
 // Rebuilt clean: every route below is one CryptoPulse's index.html actually
 // calls (verified by grepping PULSE_WORKER_URL usage in the live app). Nothing
@@ -1857,7 +1857,7 @@ const SCOMP_NEWS_FEEDS = {
 };
 
 // fetch with a hard timeout and at most `retries` retries on network error, timeout, 429 or 5xx.
-async function scompFetch(url, init = {}, { timeoutMs = SCOMP_TIMEOUT_MS, retries = 1, sleep = (ms) => new Promise(r => setTimeout(r, ms)), fetchImpl = fetch } = {}) {
+async function scompFetch(url, init = {}, { timeoutMs = SCOMP_TIMEOUT_MS, retries = 1, delays = null, sleep = (ms) => new Promise(r => setTimeout(r, ms)), fetchImpl = fetch } = {}) {
   let lastErr = null, attempts = 0;
   for (let i = 0; i <= retries; i++) {
     attempts++;
@@ -1872,7 +1872,7 @@ async function scompFetch(url, init = {}, { timeoutMs = SCOMP_TIMEOUT_MS, retrie
       if (e.attempts) throw e;                                  // non-retryable HTTP error
       lastErr = e.name === 'AbortError' ? new Error(`timeout after ${timeoutMs} ms`) : e;
     } finally { clearTimeout(timer); }
-    if (i < retries) await sleep(1000 * (i + 1));
+    if (i < retries) await sleep(delays?.[i] ?? 1000 * (i + 1));
   }
   lastErr.attempts = attempts;
   throw lastErr;
@@ -1903,6 +1903,8 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
   const each = (ids, f) => { const o = {}; for (const id of ids) { try { o[id] = f(id); } catch (e) { o[id] = e; } } return o; };
   const hlPost = (body) => scompFetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }, opts);
   let btcChg = null;
+  // FRED publishes these series once per working day, so it is read three times a day (cpx-raw.js), not each hour.
+  const fredStored = lastFredReads(env).catch(e => { console.error('Stored FRED values not readable:', e.message); return new Map(); });
 
   await Promise.all([
     run(['funding', 'longshort', 'hypefunding'], async () => {
@@ -1987,20 +1989,34 @@ async function collectServerSources(env, { now = Date.now(), fetchImpl = fetch, 
       if (typeof env.FRED_API_KEY !== 'string' || !env.FRED_API_KEY.trim()) {
         return { [id]: { status: 'unavailable', error: 'requires FRED_API_KEY secret on the Worker' } };
       }
-      const u = `https://api.stlouisfed.org/fred/series/observations?series_id=${cfg.series}&api_key=${encodeURIComponent(env.FRED_API_KEY.trim())}&file_type=json&sort_order=desc&limit=5`;
-      const res = await scompFetch(u, { cf: { cacheTtl: 0, cacheEverything: false } }, opts);
-      const o = scompParseFredObservations(await res.json());
-      if (o.length < 2) throw new Error('FRED: fewer than two valid observations');
-      const date = Date.parse(o[0].date + 'T00:00:00Z');
-      if (!Number.isFinite(date)) throw new Error('FRED: latest publisher date is invalid');
-      if (date > now + 5 * 60000) throw new Error('FRED: publisher date is in the future');
-      tap((t, c) => t(id, c.fred(o), date));
+      const stored = (await fredStored).get(id);
+      let o, date, attempts = 0, note = null;
+      if (!stored || fredReadDue(stored.fetched_at, now)) {
+        try {
+          const u = `https://api.stlouisfed.org/fred/series/observations?series_id=${cfg.series}&api_key=${encodeURIComponent(env.FRED_API_KEY.trim())}&file_type=json&sort_order=desc&limit=5`;
+          const res = await scompFetch(u, { headers: FRED_HEADERS, cf: { cacheTtl: 0, cacheEverything: false } }, { ...opts, retries: 2, delays: [5000, 20000] });
+          attempts = res.attempts;
+          const read = scompParseFredObservations(await res.json());
+          if (read.length < 2) throw new Error('FRED: fewer than two valid observations');
+          const readDate = Date.parse(read[0].date + 'T00:00:00Z');
+          if (!Number.isFinite(readDate)) throw new Error('FRED: latest publisher date is invalid');
+          if (readDate > now + 5 * 60000) throw new Error('FRED: publisher date is in the future');
+          tap((t, c) => t(id, c.fred(read), readDate));
+          o = read; date = readDate;
+        } catch (e) {
+          if (!stored) throw e;
+          // The stored value is used, and fetched_at stays old, so the next hourly run tries again.
+          attempts = e.attempts ?? attempts;
+          note = `read failed (${e.message}), last stored value used`.slice(0, 300);
+        }
+      }
+      if (!o) { o = stored.observations; date = stored.observed_at; }
       // FRED daily series are published on business days. Five calendar days
       // allows normal weekends/holidays while still flagging a stalled feed.
       if (now - date > 5 * 24 * SCOMP_H) {
-        return { [id]: { status: 'stale', observed_at: date, error: 'FRED latest observation is older than 5 calendar days' }, __attempts: res.attempts };
+        return { [id]: { status: 'stale', observed_at: date, error: 'FRED latest observation is older than 5 calendar days' }, __attempts: attempts };
       }
-      return { [id]: { score: scompScorers.fred(o, cfg), observed_at: date }, __attempts: res.attempts };
+      return { [id]: { score: scompScorers.fred(o, cfg), observed_at: date, error: note }, __attempts: attempts };
     })),
     run(['ninemag'], async () => {
       const settled = await Promise.allSettled(SCOMP_NINE_MAG.map(sym => scompYahooQuote(sym, opts)));
@@ -3212,7 +3228,7 @@ RULES:
         // that never showed up in our numbers. Root cause: an edge cache hit
         // on this exact outbound URL (series_id+api_key never change between
         // polls), serving stale bytes instead of a fresh FRED response.
-        const res = await fetch(fredUrl, { cf: { cacheTtl: 0, cacheEverything: false } });
+        const res = await fetch(fredUrl, { headers: FRED_HEADERS, cf: { cacheTtl: 0, cacheEverything: false } });
         if (!res.ok) throw new Error('FRED ' + res.status);
         const json = await res.json();
         const obs = (json.observations || []).filter(o => o.value !== '.'); // FRED utilise "." pour les valeurs manquantes

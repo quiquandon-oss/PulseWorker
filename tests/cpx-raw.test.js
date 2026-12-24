@@ -3,18 +3,18 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { extractFunctions } from './helpers/extract.js';
-import { CAPTURE, RAW_SOURCES, fredKnownAt, latestRaw, rawHistory, rawTap, storeRaw } from '../cpx-raw.js';
+import { CAPTURE, FRED_HEADERS, RAW_SOURCES, fredKnownAt, fredReadDue, lastFredReads, latestRaw, rawHistory, rawTap, storeRaw } from '../cpx-raw.js';
 import { handleCryptoPredictContextApi } from '../cpx-context-api.js';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
 const H = 3600000, NOW = Date.UTC(2026, 11, 24, 8, 5);
 const SRC = readFileSync(new URL('../worker.js', import.meta.url), 'utf8');
 const slice = (a, b) => SRC.slice(SRC.indexOf(a), SRC.indexOf(b, SRC.indexOf(a)));
-const collect = new Function([
+const collect = new Function('FRED_HEADERS', 'fredReadDue', 'lastFredReads', [
   extractFunctions('parseRssTitles', 'stripHtml', 'recomputeComposite'),
   `const SENTIMENT_DEFAULT_WEIGHTS = {}, SENTIMENT_DEFAULT_WEIGHTS_VERSION = 'x', V1_COMPOSITE_FORMULA = 'x';`,
   `const getHlOiReading = async () => ({ status: 'MISSING' }), getRiskRegimeReading = async () => ({ status: 'MISSING' });`,
-  slice('// ═══ Server-side V1 sentiment collection', 'export default {'), 'return collectServerSources;'].join('\n'))();
+  slice('// ═══ Server-side V1 sentiment collection', 'export default {'), 'return collectServerSources;'].join('\n'))(FRED_HEADERS, fredReadDue, lastFredReads);
 
 const json = (b, status = 200) => ({ ok: status < 400, status, json: async () => b, text: async () => (typeof b === 'string' ? b : JSON.stringify(b)) });
 const HL = [{ universe: ['BTC', 'ETH', 'HYPE', 'SOL', 'LINK'].map((name) => ({ name })) },
@@ -77,7 +77,7 @@ describe('ok or stale', () => {
     for (const id of SNAP) expect([id, now[id].status]).toEqual([id, 'ok']);
     expect(now.sosovalue).toMatchObject({ status: 'stale', reason: 'No API key on the V1 Worker' });
     expect(now.okx_liquidations).toMatchObject({ status: 'stale', reason: 'No data yet' });
-    for (const id of SNAP) expect([id, (await at(NOW + 5 * H))[id].status]).toEqual([id, 'stale']);
+    for (const id of SNAP) expect([id, (await at(NOW + (RAW_SOURCES[id].readAge ? 15 : 5) * H))[id].status]).toEqual([id, 'stale']);
     for (const s of Object.values(now)) expect(['ok', 'stale']).toContain(s.status);
   });
   it('a fresh read of old provider data is stale; a quiet feed that is still checked is ok', async () => {
@@ -158,5 +158,71 @@ describe('route', () => {
     expect((await call('/v1/context/raw', 'pulseworker-v2')).status).toBe(403);
     vi.stubGlobal('fetch', async () => json({}, 429));
     expect((await call(`/v1/context/raw/btc/history?from=${NOW}`)).status).toBe(429);
+  });
+});
+
+describe('FRED: three planned reads a day, the stored value in between', () => {
+  const IDS = ['yield10y', 'nasdaq', 'sp500'], at = (d, h, m = 0) => Date.UTC(2026, 11, d, h, m);
+  const refused = () => json('', 520);
+  // One hourly run against a real in-memory table: collect, then store, as the Worker does.
+  async function hour(env, now, fred) {
+    const calls = [], waits = [], t = rawTap(now);
+    const fetchImpl = net({ stlouisfed: (url, init) => { calls.push(init); return fred ? fred(url, init) : net()(url, init); } });
+    const out = await collect({ DB: env.DB, FRED_API_KEY: 'k' }, { now, fetchImpl, sleep: async (ms) => { waits.push(ms); }, raw: { tap: t.tap, capture: CAPTURE } });
+    await storeRaw(env, t.rows, now);
+    return { calls, waits, by: Object.fromEntries(out.observations.map((o) => [o.source_id, o])) };
+  }
+
+  it('a read is due at 06, 17 and 23 UTC, and stays due until it succeeds', () => {
+    expect(fredReadDue(at(23, 23, 1), at(24, 5, 59))).toBe(false);
+    expect(fredReadDue(at(23, 23, 1), at(24, 6))).toBe(true);
+    expect(fredReadDue(at(24, 6), at(24, 16, 59))).toBe(false);
+    expect(fredReadDue(at(24, 6), at(24, 17))).toBe(true);
+    expect(fredReadDue(at(24, 6), at(24, 19))).toBe(true);
+    expect(fredReadDue(at(24, 17), at(25, 0, 30))).toBe(true);
+    expect(fredReadDue(undefined, at(24, 12))).toBe(true);
+  });
+  it('reads at once when nothing is stored, then only three times in 24 hours', async () => {
+    const env = db();
+    expect((await hour(env, at(23, 12))).calls).toHaveLength(3);
+    const hours = [];
+    for (let i = 1; i <= 24; i++) { const r = await hour(env, at(23, 12) + i * H); if (r.calls.length) hours.push([(12 + i) % 24, r.calls.length]); for (const id of IDS) expect(r.by[id].status).toBe('ok'); }
+    expect(hours).toEqual([[17, 3], [23, 3], [6, 3]]);
+  });
+  it('a stored value gives the same score and the same observation date as a read', async () => {
+    const env = db(), a = await hour(env, at(24, 7)), b = await hour(env, at(24, 8));
+    expect(b.calls).toHaveLength(0);
+    for (const id of IDS) expect(b.by[id]).toMatchObject({ status: 'ok', score: a.by[id].score, observed_at: a.by[id].observed_at, attempts: 0, error: null });
+  });
+  it('a refused read keeps the stored value, says so, and is tried again the next hour', async () => {
+    const env = db(), a = await hour(env, at(24, 7)), b = await hour(env, at(24, 17), refused);
+    expect(b.calls).toHaveLength(9);                       // 3 series, 3 tries each
+    expect(b.waits.filter((w) => w === 5000)).toHaveLength(3); expect(b.waits.filter((w) => w === 20000)).toHaveLength(3);
+    for (const id of IDS) expect(b.by[id]).toMatchObject({ status: 'ok', score: a.by[id].score, attempts: 3, error: 'read failed (HTTP 520), last stored value used' });
+    expect(env.d.prepare("SELECT count(*) n FROM cpx_raw_snapshots WHERE source_id = 'sp500'").get().n).toBe(1);
+    expect((await hour(env, at(24, 18))).calls).toHaveLength(3);
+    expect((await hour(env, at(24, 19))).calls).toHaveLength(0);
+  });
+  it('a refused read with nothing stored is still an error, never a score', async () => {
+    const r = await hour(db(), at(24, 9), refused);
+    for (const id of IDS) expect(r.by[id]).toMatchObject({ status: 'error', score: null, error: 'HTTP 520' });
+  });
+  it('a stored value older than five days is stale, not scored', async () => {
+    const env = db(); await hour(env, at(24, 7));
+    const r = await hour(env, at(28, 7), refused);
+    for (const id of IDS) expect(r.by[id]).toMatchObject({ status: 'stale', score: null });
+  });
+  it('every FRED request names the program, without personal data', async () => {
+    const r = await hour(db(), at(24, 9));
+    for (const c of r.calls) expect(c.headers).toEqual({ 'User-Agent': 'PulseWorker/1.0 (economic data reader)', Accept: 'application/json' });
+    let seen; await rawHistory({ FRED_API_KEY: 'k' }, 'sp500', NOW - 9 * 24 * H, NOW, { now: NOW, fetchImpl: async (u, i) => { seen = i.headers; return json({ observations: [] }); } });
+    expect(seen).toEqual(FRED_HEADERS);
+    expect(slice('const fredUrl =', 'if (!res.ok)')).toContain('headers: FRED_HEADERS');
+  });
+  it('the monitor stays OK between planned reads and turns STALE when reads keep failing', async () => {
+    const env = db(); await hour(env, at(23, 6));
+    const status = async (now) => (await latestRaw(env, now)).find((x) => x.id === 'nasdaq');
+    expect((await status(at(23, 17))).status).toBe('ok');
+    expect(await status(at(23, 21))).toMatchObject({ status: 'stale', reason: 'Last reads failed' });
   });
 });

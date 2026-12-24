@@ -4,6 +4,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { extractFunctions } from './helpers/extract.js';
+import { FRED_HEADERS, fredReadDue, lastFredReads } from '../cpx-raw.js';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
 const SRC = readFileSync(new URL('../worker.js', import.meta.url), 'utf8');
@@ -13,7 +14,8 @@ const between = (a, b) => SRC.slice(SRC.indexOf(a), SRC.indexOf(b, SRC.indexOf(a
 const constLine = (name) => { const i = SRC.indexOf(`const ${name} =`); return SRC.slice(i, SRC.indexOf(';\n', i) + 1); };
 const objConst = (name) => { const i = SRC.indexOf(`const ${name} = {`); return SRC.slice(i, SRC.indexOf('\n};', i) + 3); };
 
-function load(stubs = {}) {
+function load(overrides = {}) {
+  const stubs = { FRED_HEADERS, fredReadDue, lastFredReads, ...overrides };
   const body = [
     constLine('V1_COMPOSITE_FORMULA'), objConst('SENTIMENT_DEFAULT_WEIGHTS'), constLine('SENTIMENT_DEFAULT_WEIGHTS_VERSION'),
     extractFunctions('parseRssTitles', 'stripHtml', 'recomputeComposite'),

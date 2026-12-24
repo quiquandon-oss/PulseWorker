@@ -1,7 +1,7 @@
 // CryptoPredict X context API: authenticated and read-only.
 // Owner decision, 24 Dec 2026: every V1 and V2 source is available raw through /v1/context/raw (see cpx-raw.js).
 // V1/V2 scores, composites, risk regime and forecasts are never served.
-import { RAW_SOURCES, RAW_VERSION, latestRaw, rawHistory } from "./cpx-raw.js";
+import { FRED_HEADERS, RAW_SOURCES, RAW_VERSION, latestRaw, rawHistory } from "./cpx-raw.js";
 const MAX_FRED_DAYS = 400;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const RATE_WINDOW_MS = 60_000;
@@ -214,7 +214,7 @@ export async function handleCryptoPredictContextApi(request, env, worker, now = 
     upstream.searchParams.set("observation_start",start);
     upstream.searchParams.set("observation_end",end);
     try {
-      const payload = await fetchJson(upstream.toString());
+      const payload = await fetchJson(upstream.toString(), FRED_HEADERS);
       if (!Array.isArray(payload.observations)) return json({ok:false,error:"provider_error"},502);
       return json({ok:true,schema_version:"context-api-v1",worker,provider:"FRED",dataset:series,request_id:rid,
         retrieved_at:isoNow(now),provider_time_semantics:"date_only",observations:payload.observations,
