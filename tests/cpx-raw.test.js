@@ -125,6 +125,15 @@ describe('history has no look-ahead', () => {
 });
 
 describe('history windows', () => {
+  it('serves CoinMarketCap history from the time it was read', async () => {
+    const e = db();
+    e.d.exec('CREATE TABLE cmc_snapshots (dataset TEXT, fetched_ts INTEGER, observed_ts INTEGER, payload_json TEXT)');
+    const add = (...a) => e.d.prepare('INSERT INTO cmc_snapshots VALUES (?,?,?,?)').run(...a);
+    add('global_latest', NOW - 5 * H, NOW - 5.1 * H, '{"total_market_cap":1.7e12}'); add('fear_greed', NOW - 5 * H, null, '{"value":1}'); add('global_latest', NOW - 4 * H, null, '{"total_market_cap":1.8e12}');
+    const { rows } = await rawHistory(e, 'coinmarketcap', NOW - 24 * H, NOW, { now: NOW - 4.5 * H });
+    expect(rows).toEqual([{ t: NOW - 5 * H, observed_at: NOW - 5.1 * H, values: { total_market_cap: 1.7e12 } }]);
+    expect((await rawHistory(e, 'coinmarketcap', NOW - 24 * H, NOW, { now: NOW })).rows).toHaveLength(2);
+  });
   it('serves snapshots on the 6-hour grid and walks long ranges in windows', async () => {
     const e = db(); for (let i = 0; i < 24; i++) { const at = Date.UTC(2026, 11, 23, i, 2), t = rawTap(at); t.tap('onchain', { difficultyChange: i }); await storeRaw(e, t.rows, at); }
     expect((await rawHistory(e, 'onchain', NOW - 40 * H, NOW, { now: NOW })).rows.map((r) => r.values.difficultyChange)).toEqual([0, 6, 12, 18]);

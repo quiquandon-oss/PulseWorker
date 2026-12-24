@@ -255,6 +255,8 @@ async function storedHistory(env, id, src, from, to) {
     .map((r) => ({ t: r.ts + 5 * 60000, observed_at: r.ts, values: { value: r.value } }));
   if (src.store === 'events') return seriesByTime(await query(env, 'SELECT series k, bucket_ts t, value v, observed_ts seen FROM event_observations WHERE source = ? AND bucket_ts BETWEEN ? AND ? ORDER BY bucket_ts LIMIT ?', src.source, from, to, 6 * MAX_ROWS))
     .map((r) => ({ t: Math.max(r.t + H, r.first), observed_at: r.t, values: r.v }));
+  if (src.store === 'cmc') return (await query(env, "SELECT fetched_ts, observed_ts, payload_json FROM cmc_snapshots WHERE dataset = 'global_latest' AND fetched_ts BETWEEN ? AND ? ORDER BY fetched_ts LIMIT ?", from, to, MAX_ROWS))
+    .map((r) => ({ t: r.fetched_ts, observed_at: r.observed_ts ?? r.fetched_ts, values: parse(r.payload_json) }));
   if (src.store === 'foufi') return (await query(env, `SELECT ${FOUFI_COLS} FROM foufi_digest WHERE published_ts BETWEEN ? AND ? ORDER BY published_ts LIMIT ?`, from, to, MAX_ROWS)).map(foufiRow);
   if (src.store === 'evidence') return (await query(env, 'SELECT title, summary, published_ts, retrieved_ts FROM sv2_evidence WHERE source_id = ? AND retrieved_ts BETWEEN ? AND ? ORDER BY retrieved_ts LIMIT ?', id, from, to, MAX_ROWS))
     .map((r) => ({ t: r.retrieved_ts, observed_at: r.published_ts ?? r.retrieved_ts, values: { titles: [r.title], summary: r.summary ?? null } }));
