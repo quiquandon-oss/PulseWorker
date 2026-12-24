@@ -49,6 +49,12 @@ export const RAW_SOURCES = {
   coinmarketcap: S('CoinMarketCap', 'Market', 'cmc', 6 * H),
   onchain: S('mempool.space', 'On-chain', 'snap', 3 * H),
   usdt_supply: S('DeFiLlama', 'On-chain', 'research', 3 * H, { source: 'defillama_usdt_supply' }),
+  // For CryptoPredict X only (owner decision 58, 24 Dec 2026): read by collectExtra, never by the V1 score.
+  vix: S('FRED', 'Macro', 'snap', 7 * DAY, { hist: 'fred', series: 'VIXCLS', readAge: FRED_READ_AGE, extra: true }),
+  credit_stress: S('FRED', 'Macro', 'snap', 7 * DAY, { hist: 'fred', series: 'BAMLH0A0HYM2', readAge: FRED_READ_AGE, extra: true }),
+  dollar_liquidity: S('FRED', 'Macro', 'snap', 12 * DAY, { hist: 'liquidity', readAge: FRED_READ_AGE, extra: true }),
+  usdc_supply: S('DeFiLlama', 'On-chain', 'snap', 3 * DAY, { hist: 'llama', coin: 2, readAge: FRED_READ_AGE, extra: true }),
+  econ_calendar: S('FRED + Federal Reserve', 'Macro', 'snap', 24 * H, { hist: 'calendar', readAge: FRED_READ_AGE, extra: true }),
   fng: S('Alternative.me', 'Sentiment', 'snap', 36 * H, { hist: 'fng' }),
   foufi: S('YouTube', 'Sentiment', 'foufi', 48 * H),
   cryptonews: S('CoinTelegraph', 'News', 'snap', 3 * H),
@@ -113,7 +119,7 @@ export function fredReadDue(lastReadMs, now) {
 }
 // Last successful read per FRED source: { fetched_at, observed_at, observations } with the newest observation first.
 export async function lastFredReads(env) {
-  const ids = Object.keys(RAW_SOURCES).filter((id) => RAW_SOURCES[id].hist === 'fred' && RAW_SOURCES[id].store === 'snap');
+  const ids = Object.keys(RAW_SOURCES).filter((id) => RAW_SOURCES[id].hist === 'fred' && RAW_SOURCES[id].store === 'snap' && !RAW_SOURCES[id].extra);
   const out = new Map();
   for (const id of ids) {
     const [r] = await query(env, 'SELECT observed_at, fetched_at, values_json FROM cpx_raw_snapshots WHERE source_id = ? ORDER BY slot_ts DESC LIMIT 1', id);
@@ -234,6 +240,31 @@ export function fredKnownAt(date) {
   do d.setUTCDate(d.getUTCDate() + 1); while (d.getUTCDay() === 0 || d.getUTCDay() === 6);
   return d.getTime();
 }
+const utcDay = (date) => Date.parse(date + 'T00:00:00Z');
+const isoDay = (t) => new Date(t).toISOString().slice(0, 10);
+const fredGet = (env, fetchImpl, path) => {
+  if (!env.FRED_API_KEY) throw new Error('provider_unavailable');
+  return getJson(fetchImpl, `https://api.stlouisfed.org/fred/${path}&api_key=${encodeURIComponent(env.FRED_API_KEY.trim())}&file_type=json`, { headers: FRED_HEADERS });
+};
+async function fredSeries(env, fetchImpl, id, from, to) {
+  const j = await fredGet(env, fetchImpl, `series/observations?series_id=${id}&observation_start=${isoDay(from)}&observation_end=${isoDay(to)}`);
+  return (j.observations || []).map((o) => ({ date: o.date, value: num(o.value) })).filter((o) => o.value !== null);
+}
+// FRED release 10 is the Consumer Price Index, 50 is the Employment Situation. Planned dates are included.
+async function releaseDates(env, fetchImpl, id, from) {
+  const j = await fredGet(env, fetchImpl, `release/dates?release_id=${id}&realtime_start=${isoDay(from)}&realtime_end=9999-12-31&include_release_dates_with_no_data=true&sort_order=asc&limit=1000`);
+  return (j.release_dates || []).map((r) => r.date).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+}
+// Last day of each planned Fed meeting: the decision comes at 14:00 New York time.
+// From federalreserve.gov/monetarypolicy/fomccalendars.htm, read 24 Dec 2026. Add 2028 before the last date passes: after
+// it, the calendar is STALE and never "no event".
+export const FED_MEETINGS = ['2026-01-28', '2026-03-18', '2026-04-29', '2026-06-17', '2026-07-29', '2026-09-16', '2026-10-28', '2026-12-09',
+  '2027-01-27', '2027-03-17', '2027-04-28', '2027-06-09', '2027-07-28', '2027-09-15', '2027-10-27', '2027-11-17', '2028-01-26'];
+export function newYorkTime(date, hour, minute) {
+  const utc = utcDay(date) + hour * H + minute * 60000;
+  const there = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', hourCycle: 'h23' }).format(new Date(utc + 5 * H)));
+  return utc + (there === hour ? 5 : 4) * H;
+}
 const HISTORY = {
   // Hyperliquid answers at most 500 funding rows per call: 20 hourly days.
   async funding(src, from, to, { fetchImpl }) {
@@ -248,10 +279,40 @@ const HISTORY = {
     return rows.map((c) => ({ t: c.T + 1, observed_at: c.T + 1, values: { price: num(c.c), high: num(c.h), low: num(c.l), volume: num(c.v) } }));
   },
   async fred(src, from, to, { env, fetchImpl }) {
-    if (!env.FRED_API_KEY) throw new Error('provider_unavailable');
-    const day = (t) => new Date(t).toISOString().slice(0, 10);
-    const j = await getJson(fetchImpl, `https://api.stlouisfed.org/fred/series/observations?series_id=${src.series}&api_key=${encodeURIComponent(env.FRED_API_KEY.trim())}&file_type=json&observation_start=${day(from)}&observation_end=${day(to)}`, { headers: FRED_HEADERS });
-    return (j.observations || []).filter((o) => num(o.value) !== null).map((o) => ({ t: fredKnownAt(o.date), observed_at: Date.parse(o.date + 'T00:00:00Z'), values: { value: num(o.value) } }));
+    const obs = await fredSeries(env, fetchImpl, src.series, from, to);
+    return obs.map((o) => ({ t: fredKnownAt(o.date), observed_at: utcDay(o.date), values: { value: o.value } }));
+  },
+  // Fed assets, less the Treasury account and the reverse repo, in billions of dollars. The first two are for Wednesday
+  // and come out on Thursday evening, or Friday evening after a holiday: usable here from Saturday 00:00 UTC.
+  async liquidity(src, from, to, { env, fetchImpl }) {
+    const [assets, treasury, repo] = await Promise.all(['WALCL', 'WDTGAL', 'RRPONTSYD'].map(async (id) =>
+      new Map((await fredSeries(env, fetchImpl, id, from - 7 * DAY, to)).map((o) => [utcDay(o.date), o.value]))));
+    return [...assets].flatMap(([d, a]) => {
+      const back = [0, 1, 2, 3, 4].find((k) => repo.has(d - k * DAY));   // no reverse repo value on a holiday: the last one
+      if (!treasury.has(d) || back === undefined) return [];
+      const v = { assets: a / 1000, treasury_account: treasury.get(d) / 1000, reverse_repo: repo.get(d - back * DAY) };
+      return [{ t: d + 3 * DAY, observed_at: d, values: { value: v.assets - v.treasury_account - v.reverse_repo, ...v } }];
+    });
+  },
+  // One value a day. The day must be over before its value is used.
+  async llama(src, from, to, { fetchImpl }) {
+    const j = await getJson(fetchImpl, `https://stablecoins.llama.fi/stablecoincharts/all?stablecoin=${src.coin}`);
+    if (!Array.isArray(j)) throw new Error('provider_error');
+    return j.map((p) => ({ d: num(p.date) * 1000, value: num(p.totalCirculating?.peggedUSD) })).filter((p) => p.d > 0 && p.value > 0)
+      .map((p) => ({ t: p.d + 26 * H, observed_at: p.d, values: { value: p.value } }));
+  },
+  // How many big announcements come in the 24 hours after each 6-hour step. The dates are public long before.
+  async calendar(src, from, to, { env, fetchImpl, now }) {
+    const [cpi, jobs] = await Promise.all([10, 50].map((id) => releaseDates(env, fetchImpl, id, from)));
+    const events = { cpi: cpi.map((d) => newYorkTime(d, 8, 30)), jobs: jobs.map((d) => newYorkTime(d, 8, 30)), fed: FED_MEETINGS.map((d) => newYorkTime(d, 14, 0)) };
+    const end = Math.min(to, now), first = Math.max(from, utcDay(FED_MEETINGS[0])), out = [];
+    // No later date in a list means that the list is not complete: then "no event" would be a guess.
+    for (const times of Object.values(events)) if (!times.some((t) => t > end + DAY)) throw new Error('provider_error');
+    for (let t = Math.ceil(first / SNAP_STEP) * SNAP_STEP; t <= end; t += SNAP_STEP) {
+      const next = Object.fromEntries(Object.entries(events).map(([k, times]) => [k, times.filter((x) => x > t && x <= t + DAY).length]));
+      out.push({ t, observed_at: t, values: { events_24h: next.cpi + next.jobs + next.fed, ...next } });
+    }
+    return out;
   },
   async yahoo(src, from, to, { fetchImpl }) {
     const by = new Map();
@@ -292,7 +353,24 @@ async function storedHistory(env, id, src, from, to) {
 export async function rawHistory(env, id, from, to, { fetchImpl = fetch, now = Date.now() } = {}) {
   const src = RAW_SOURCES[id];
   const page = PAGE[src.hist || src.store], end = page ? Math.min(to, from + page) : to;
-  const got = src.hist ? await HISTORY[src.hist](src, from, end, { env, fetchImpl }) : await storedHistory(env, id, src, from, end);
+  const got = src.hist ? await HISTORY[src.hist](src, from, end, { env, fetchImpl, now }) : await storedHistory(env, id, src, from, end);
   const rows = got.filter((r) => r.t <= now && r.observed_at >= from - 7 * DAY && r.observed_at <= to).sort((a, b) => a.t - b.t);
   return { rows: rows.slice(-MAX_ROWS), next: end < to ? end + 1 : null };
+}
+
+// ---- sources that only CryptoPredict X uses ------------------------------------------------------------------------
+// Read at the three FRED hours, through the same code as the history, so the monitor and the history cannot differ.
+// A failed read stays due and is tried again by the next hourly run. One source never stops another.
+export async function collectExtra(env, { now = Date.now(), fetchImpl = fetch } = {}) {
+  const { tap, rows } = rawTap(now);
+  await Promise.all(Object.keys(RAW_SOURCES).filter((id) => RAW_SOURCES[id].extra).map(async (id) => {
+    try {
+      const [last] = await query(env, 'SELECT max(fetched_at) t FROM cpx_raw_snapshots WHERE source_id = ?', id);
+      if (!fredReadDue(last?.t ?? undefined, now)) return;
+      const newest = (await rawHistory(env, id, now - 30 * DAY, now, { fetchImpl, now })).rows.at(-1);
+      if (!newest) throw new Error('no usable value');
+      tap(id, newest.values, newest.observed_at);
+    } catch (e) { console.error(`Raw source ${id} failed:`, ['rate_limited', 'provider_error', 'provider_unavailable', 'no usable value'].includes(e?.message) ? e.message : 'no answer'); }
+  }));
+  return storeRaw(env, rows, now);
 }

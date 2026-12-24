@@ -36,6 +36,12 @@ Use a unique random token of at least 32 characters for each Worker. Do not reus
   or no collector.
 - **FRED** (`yield10y`, `nasdaq`, `sp500`) is read at 06, 17 and 23 UTC, with hourly tries after a failure. It is
   `stale` when no read has succeeded for 14 hours.
+- **Only for CryptoPredict X** (owner decision 58, 24 Dec 2026), never in the V1 score. Read at the same three hours:
+  - `vix`: FRED `VIXCLS`. `credit_stress`: FRED `BAMLH0A0HYM2`.
+  - `dollar_liquidity`: FRED `WALCL` minus `WDTGAL` minus `RRPONTSYD`, in billions of dollars, usable from Saturday.
+  - `usdc_supply`: DeFiLlama, one value a day, usable 2 hours after the day ends.
+  - `econ_calendar`: number of announcements in the next 24 hours. Inflation (FRED release 10), jobs (release 50), and
+    the Fed decisions (list `FED_MEETINGS`; add the 2028 dates before it ends).
 - **Foufi** gives the title, the AI summary and the up/down opinion, by owner decision.
 - **Never served:** V1/V2 scores, composites, risk regime, forecasts.
 

@@ -1,5 +1,5 @@
 import { handleCryptoPredictContextApi } from './cpx-context-api.js';
-import { CAPTURE, FRED_HEADERS, fredReadDue, lastFredReads, rawTap, storeRaw } from './cpx-raw.js';
+import { CAPTURE, FRED_HEADERS, collectExtra, fredReadDue, lastFredReads, rawTap, storeRaw } from './cpx-raw.js';
 // worker.js — Cloudflare Worker backend for CryptoPulse, exclusively.
 // Rebuilt clean: every route below is one CryptoPulse's index.html actually
 // calls (verified by grepping PULSE_WORKER_URL usage in the live app). Nothing
@@ -2247,6 +2247,7 @@ export default {
       ctx.waitUntil((env.SERVER_COMPOSITE === '1' ? runServerComposite(env, { now: rawNow, raw }) : collectServerSources(env, { now: rawNow, raw }))
         .catch(e => console.error('Server composite failed:', e.message))
         .then(() => storeRaw(env, rawRows, rawNow)).catch(e => console.error('Raw source store failed:', e.message)));
+      ctx.waitUntil(collectExtra(env, { now: rawNow }).catch(e => console.error('Extra raw sources failed:', e.message)));
     } else {
       ctx.waitUntil(runTechnicalEvaluation(env));
       // Once a day (06:00 tick of "0 6,18 * * *"): shadow weight proposal.
