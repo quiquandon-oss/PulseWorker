@@ -149,19 +149,61 @@ export async function checkPrices(detail, publishedTs) {
 }
 
 // ---- one reading per hour at most -----------------------------------------------------------------------------------
-async function readVideo(env, video) {
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${DETAIL_MODEL}:generateContent`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
-    body: JSON.stringify({
-      contents: [{ parts: [{ file_data: { file_uri: video.url } }, { text: detailPrompt(video.published_ts) }] }],
-      generationConfig: { responseMimeType: 'application/json' },
-    }),
-  });
-  if (!res.ok) throw new Error(`Gemini API ${res.status}: ${(await res.text()).slice(0, 300)}`);
-  const c = (await res.json())?.candidates?.[0];
-  if (c?.finishReason && c.finishReason !== 'STOP') throw new Error('Gemini stopped early: ' + c.finishReason);
-  const answer = (c?.content?.parts || []).filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
+// The answer comes in small parts (a stream). Without it the connection stays silent until the whole answer is ready, and
+// Cloudflare closes it after about two minutes (error 524, the long evening video of 24 Dec 2026). The notes of the
+// thinking phase (includeThoughts) come first, so the first part does not wait for the answer. They are not kept.
+const MAX_WAIT = 10 * MIN;  // the hourly run may take 15 minutes; a stop from here is saved as an error
+
+// Calls onPart for each part of the stream, wherever the network cuts it.
+async function readStream(body, onPart) {
+  const reader = body.getReader(), decoder = new TextDecoder();
+  let rest = '';
+  const take = (event) => {
+    const data = event.split(/\r\n|\n|\r/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5)).join('\n').trim();
+    if (!data) return;
+    let part;
+    try { part = JSON.parse(data); } catch { throw new Error('A part of the answer is broken'); }
+    onPart(part);
+  };
+  for (;;) {
+    const { done, value } = await reader.read();
+    rest += done ? decoder.decode() : decoder.decode(value, { stream: true });
+    // A \r at the end can be the first half of \r\n: it waits for the next piece.
+    const events = rest.split(/\r\n\r\n|\n\n|\r\r(?!\n|$)/);
+    rest = events.pop();
+    events.forEach(take);
+    if (done) return take(rest);
+  }
+}
+
+async function readVideo(env, video, maxWait) {
+  const start = Date.now();
+  let first = null, answer = '', finish = null;
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${DETAIL_MODEL}:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
+      body: JSON.stringify({
+        contents: [{ parts: [{ file_data: { file_uri: video.url } }, { text: detailPrompt(video.published_ts) }] }],
+        generationConfig: { responseMimeType: 'application/json', thinkingConfig: { includeThoughts: true } },
+      }),
+      signal: AbortSignal.timeout(maxWait),
+    });
+    if (!res.ok) throw new Error(`Gemini API ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    await readStream(res.body, (part) => {
+      first ??= Date.now();
+      if (part?.error) throw new Error(`Gemini API ${part.error.code}: ${String(part.error.message).slice(0, 200)}`);
+      if (part?.promptFeedback?.blockReason) throw new Error('Gemini refused: ' + part.promptFeedback.blockReason);
+      const c = part?.candidates?.[0];
+      answer += (c?.content?.parts || []).filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
+      finish = c?.finishReason || finish;
+    });
+    // A stream that ends without "STOP" was cut: half an answer is never saved, even if it can be read.
+    if (finish !== 'STOP') throw new Error(finish ? 'Gemini stopped early: ' + finish : 'The answer was cut off');
+  } catch (e) {
+    const s = (t) => Math.round((t - start) / 1000) + ' s';
+    throw new Error(`${e?.message || e} [after ${s(Date.now())}, ${first ? 'first part after ' + s(first) : 'nothing had arrived'}]`);
+  }
   let raw;
   try { raw = JSON.parse(answer); } catch { throw new Error('The answer is not valid JSON'); }
   const d = normalizeDetail(raw);
@@ -177,7 +219,7 @@ export async function detailAfterFirst(env, first, opts) {
 }
 
 // Off unless the owner sets FOUFI_DETAIL = "1". With the switch off it reads no table and calls nobody.
-export async function runFoufiDetail(env, { now = Date.now() } = {}) {
+export async function runFoufiDetail(env, { now = Date.now(), maxWait = MAX_WAIT } = {}) {
   if (env.FOUFI_DETAIL !== '1' || !env.GEMINI_API_KEY) return { status: 'off' };
   // The newest video of the last 72 hours (a holiday or a fault must not lose a video) that the first reading finished at least 30 minutes ago.
   const video = await env.DB.prepare(`SELECT f.video_id, f.published_ts, f.url FROM foufi_digest f LEFT JOIN foufi_detail d ON d.video_id = f.video_id
@@ -193,7 +235,7 @@ export async function runFoufiDetail(env, { now = Date.now() } = {}) {
   if (!mine) return { status: 'taken' };
   let status = 'ok', detail = null, error = null;
   try {
-    detail = await checkPrices(await readVideo(env, video), video.published_ts);
+    detail = await checkPrices(await readVideo(env, video, maxWait), video.published_ts);
   } catch (e) { status = 'error'; detail = null; error = String(e?.message || e).slice(0, 400); }
   await env.DB.prepare('UPDATE foufi_detail SET status = ?, detail_json = ?, error_message = ?, updated_ts = ? WHERE video_id = ?')
     .bind(status, detail && JSON.stringify(detail), error, now, video.video_id).run();
