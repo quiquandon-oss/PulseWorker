@@ -2,7 +2,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { MAX_ATTEMPTS, checkLevels, detailAfterFirst, detailPrompt, hlPrices, normalizeDetail, runFoufiDetail } from '../cpx-foufi-detail.js';
+import { MAX_ATTEMPTS, checkLevels, checkReasons, detailAfterFirst, detailPrompt, hlCoins, normalizeDetail, runFoufiDetail } from '../cpx-foufi-detail.js';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
 const sql = (f) => readFileSync(new URL('../db/' + f, import.meta.url), 'utf8');
@@ -42,27 +42,40 @@ describe('answer checks', () => {
 });
 
 describe('price check', () => {
-  const prices = hlPrices(HL);
-  it('reads the price list', () => { expect(prices).toEqual({ BTC: 100, LTC: 40, PEPE: 0.000004 }); expect(hlPrices(null)).toEqual({}); });
+  const prices = { BTC: 100, LTC: 40 };
+  it('reads the coin list, with the small coins per 1,000 pieces', () => {
+    expect(hlCoins(HL)).toEqual({ BTC: { name: 'BTC', per: 1, price: 100 }, LTC: { name: 'LTC', per: 1, price: 40 }, PEPE: { name: 'kPEPE', per: 1000, price: 0.000004 } });
+    expect(hlCoins(null)).toEqual({});
+  });
   const check = (coin, price, kind) => checkLevels([{ coin, price, kind }], prices);
   it('turns a level on the wrong side and keeps the first word', () => {
-    expect(check('BTC', 110, 'support').levels[0]).toMatchObject({ kind: 'resistance', said: 'support', now: 100, checked: true });
+    expect(check('BTC', 110, 'support').levels[0]).toMatchObject({ kind: 'resistance', said: 'support', price_then: 100, checked: true });
     expect(check('BTC', 90, 'resistance').levels[0]).toMatchObject({ kind: 'support', said: 'resistance' });
   });
-  it('leaves right, near and target levels alone', () => {
-    for (const [p, k] of [[90, 'support'], [110, 'resistance'], [100.9, 'support'], [150, 'target'], [80, 'target'], [120, 'invalidation']]) {
-      expect(check('BTC', p, k).levels[0]).toEqual({ coin: 'BTC', price: p, kind: k, now: 100, checked: true });
+  it('leaves right, near and target levels alone, also a target or invalidation far away', () => {
+    for (const [p, k] of [[90, 'support'], [110, 'resistance'], [100.9, 'support'], [150, 'target'], [80, 'target'], [120, 'invalidation'],
+      [900, 'target'], [5, 'target'], [900, 'invalidation'], [5, 'invalidation']]) {
+      expect(check('BTC', p, k)).toEqual({ levels: [{ coin: 'BTC', price: p, kind: k, price_then: 100, checked: true }], removed: 0 });
     }
   });
-  it('removes an impossible price and marks an unknown coin as not checked', () => {
+  it('removes an impossible support or resistance and marks an unknown coin as not checked', () => {
     expect(check('LTC', 0.32, 'support')).toEqual({ levels: [], removed: 1 });
-    expect(check('GOLD', 3650, 'resistance').levels[0]).toMatchObject({ now: null, checked: false, kind: 'resistance' });
+    expect(check('LTC', 4000, 'resistance')).toEqual({ levels: [], removed: 1 });
+    expect(check('GOLD', 3650, 'resistance').levels[0]).toMatchObject({ price_then: null, checked: false, kind: 'resistance' });
+  });
+  it('leaves out a sentence with an impossible price, never an amount of money or a possible price', () => {
+    const say = (reason, coin = 'LTC') => checkReasons([{ coin, score: 1, reason }], hlCoins(HL)).coins[0];
+    expect(say('Testing key support at $0.32.')).toEqual({ coin: 'LTC', score: 1, reason: null });
+    expect(say('Heading to $4,000.').reason).toBe(null);
+    for (const t of ['ETFs lost $13.7M', '$900K came in', '$12 billion of options', 'Support at $38.5, then $30', 'Could reach $400', 'No price', 'Fell from $1,000 billion', null]) expect(say(t).reason).toBe(t);
+    expect(say('Support at $0.32', 'XYZ').reason).toBe('Support at $0.32');
   });
 });
 
 describe('the hourly run', () => {
   afterEach(() => vi.unstubAllGlobals());
-  const setup = (reply) => {
+  const flat = { BTC: '100', LTC: '40' };
+  const setup = (reply, candles = (r) => [{ t: r.startTime, o: flat[r.coin] }]) => {
     const db = new DatabaseSync(':memory:');
     db.exec('CREATE TABLE foufi_digest (video_id TEXT PRIMARY KEY, published_ts INTEGER, url TEXT, fetched_ts INTEGER)');
     db.exec(sql('migrations/0004_foufi_detail.sql'));
@@ -70,7 +83,9 @@ describe('the hourly run', () => {
     const calls = [];
     vi.stubGlobal('fetch', async (url, init) => {
       calls.push([url, init]);
-      return url.includes('hyperliquid') ? { ok: true, json: async () => HL } : reply();
+      if (!url.includes('hyperliquid')) return reply();
+      const q = JSON.parse(init.body);
+      return { ok: true, json: async () => (q.type === 'metaAndAssetCtxs' ? HL : candles(q.req)) };
     });
     const add = (id, published, fetched) => db.prepare('INSERT INTO foufi_digest VALUES (?,?,?,?)').run(id, published, 'https://www.youtube.com/watch?v=' + id, fetched);
     return { db, calls, add, env: { DB, GEMINI_API_KEY: 'dummy', FOUFI_DETAIL: '1' }, row: (id) => db.prepare('SELECT * FROM foufi_detail WHERE video_id=?').get(id) };
@@ -136,6 +151,33 @@ describe('the hourly run', () => {
     await runFoufiDetail(s.env, { now: NOW });
     const d = JSON.parse(s.row('v').detail_json);
     expect(d.levels.map((l) => l.checked)).toEqual([false, false]); expect(d.price_ts).toBe(null);
+  });
+  it('compares with the price in the hour of the video, not with the price of today', async () => {
+    // The price was 120 in the hour of the video and is 100 now: 110 was a correct support.
+    const published = NOW - 30 * H + 25 * 60000, asked = [];
+    const s = setup(gemini(JSON.stringify(answer())), (r) => { asked.push(r); return [{ t: r.startTime - H, o: '100' }, { t: r.startTime, o: r.coin === 'BTC' ? '120' : '40' }]; });
+    s.add('v', published, NOW - H);
+    await runFoufiDetail(s.env, { now: NOW });
+    const d = JSON.parse(s.row('v').detail_json);
+    expect(d.levels[0]).toMatchObject({ coin: 'BTC', price: 110, kind: 'support', price_then: 120, checked: true });
+    expect(d.levels[0].said).toBe(undefined);
+    expect(d.price_ts).toBe(NOW - 30 * H);
+    expect(asked.map((r) => [r.coin, r.startTime])).toEqual([['BTC', NOW - 30 * H], ['LTC', NOW - 30 * H]]);
+  });
+  it('changes nothing when the past price of the hour is missing, and asks at most 12 past prices', async () => {
+    const names = Array.from({ length: 20 }, (_, i) => 'C' + i);
+    const s = setup(gemini(JSON.stringify(answer({ levels: names.map((coin) => ({ coin, price: 900, kind: 'support', t: '01:00' })) }))));
+    const f = globalThis.fetch; let past = 0;
+    vi.stubGlobal('fetch', async (u, i) => {
+      const q = u.includes('hyperliquid') && JSON.parse(i.body);
+      if (q?.type === 'metaAndAssetCtxs') return { ok: true, json: async () => [{ universe: names.map((name) => ({ name })) }, names.map(() => ({ markPx: '1' }))] };
+      if (q) { past++; return { ok: true, json: async () => [] }; }
+      return f(u, i);
+    });
+    s.add('v', NOW - 2 * H, NOW - H); await runFoufiDetail(s.env, { now: NOW });
+    const d = JSON.parse(s.row('v').detail_json);
+    expect(past).toBe(12); expect(d.levels.length).toBe(20);
+    expect(d.levels.every((l) => !l.checked && l.kind === 'support' && l.price_then === null)).toBe(true);
   });
   it('rollback removes only its own table', () => {
     const s = setup(gemini('{}')); s.db.exec(sql('rollback/0004_foufi_detail.sql'));

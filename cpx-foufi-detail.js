@@ -74,34 +74,78 @@ export function normalizeDetail(raw) {
   return d.summary && d.views.length ? d : null;
 }
 
-// ---- real prices: one free request to Hyperliquid for all coins -----------------------------------------------------
-export function hlPrices(body) {
+// ---- real prices, free, from Hyperliquid ----------------------------------------------------------------------------
+// The coins of today: { PEPE: { name: 'kPEPE', per: 1000, price } }. Small coins are listed per 1,000 pieces (kPEPE).
+export function hlCoins(body) {
   const [meta, ctxs] = Array.isArray(body) ? body : [], out = {};
   (meta?.universe || []).forEach((u, i) => {
-    const p = Number(ctxs?.[i]?.markPx);
+    const p = Number(ctxs?.[i]?.markPx), k = /^k[A-Z]/.test(u.name);
     if (u.isDelisted || !(p > 0)) return;
-    // Small coins are listed per 1,000 pieces with a small k in front (kPEPE).
-    if (/^k[A-Z]/.test(u.name)) out[u.name.slice(1)] = p / 1000; else out[u.name] = p;
+    out[k ? u.name.slice(1) : u.name] = { name: u.name, per: k ? 1000 : 1, price: k ? p / 1000 : p };
   });
   return out;
 }
 
 const NEAR = 0.01;      // closer than 1% to the price: the side is not clear, the word of the AI stays
-const TOO_FAR = 5;      // five times higher or lower than the price: a reading fault, not a level
-// Adds `now` (real price or null) and `checked`. A support above the price becomes a resistance and the other way round;
-// `said` then keeps the first word.
+const TOO_FAR = 5;      // a support or resistance five times away from the price: a reading fault. Never used for a target
+const NONSENSE = 20;    // a price in a sentence 20 times away from the price of its coin: a reading fault
+const SIDES = ['support', 'resistance'];
+// `prices` holds the price of each coin in the hour of the video, never a later one. Adds `price_then` (or null) and
+// `checked`. A support above the price becomes a resistance and the other way round; `said` then keeps the first word.
+// A target or an invalidation is never changed and never removed.
 export function checkLevels(levels, prices) {
   const out = []; let removed = 0;
   for (const l of levels) {
-    const now = prices[l.coin] ?? null;
-    if (now === null) { out.push({ ...l, now, checked: false }); continue; }
-    const r = l.price / now;
-    if (r > TOO_FAR || r < 1 / TOO_FAR) { removed++; continue; }
-    const side = r > 1 ? 'resistance' : 'support';
-    const turn = ['support', 'resistance'].includes(l.kind) && Math.abs(r - 1) > NEAR && l.kind !== side;
-    out.push(turn ? { ...l, kind: side, said: l.kind, now, checked: true } : { ...l, now, checked: true });
+    const then = prices[l.coin] ?? null;
+    if (then === null) { out.push({ ...l, price_then: null, checked: false }); continue; }
+    const r = l.price / then, sided = SIDES.includes(l.kind), side = r > 1 ? 'resistance' : 'support';
+    if (sided && (r > TOO_FAR || r < 1 / TOO_FAR)) { removed++; continue; }
+    const turn = sided && Math.abs(r - 1) > NEAR && l.kind !== side;
+    out.push(turn ? { ...l, kind: side, said: l.kind, price_then: then, checked: true } : { ...l, price_then: then, checked: true });
   }
   return { levels: out, removed };
+}
+
+// Leaves out the reason of a coin when it names an impossible price ("$0.32" for a coin of $42). Amounts of money
+// ("$900K", "$12 billion") are not prices. The coin and its score stay.
+export function checkReasons(coins, market) {
+  let removed = 0;
+  const out = coins.map((c) => {
+    const p = market[c.coin]?.price;
+    const bad = p && c.reason && [...c.reason.matchAll(/\$\s?(\d[\d,]*(?:\.\d+)?)(?![\d.,]*\d)(\s?(?:[KMBT]\b|thousand|million|billion|trillion))?/gi)]
+      .some((m) => { const r = Number(m[1].replace(/,/g, '')) / p; return !m[2] && r > 0 && (r > NONSENSE || r < 1 / NONSENSE); });
+    if (bad) removed++;
+    return bad ? { ...c, reason: null } : c;
+  });
+  return { coins: out, removed };
+}
+
+const MAX_PRICES = 12;  // price requests per video; the other coins stay "not checked"
+const hl = async (body) => {
+  try {
+    const res = await fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    return res.ok ? await res.json() : null;
+  } catch { return null; }   // no price: the levels stay, marked as not checked
+};
+
+// The opening price of the hour in which the video came out.
+async function pricesThen(levels, market, hour) {
+  const count = {}, out = {};
+  for (const l of levels) if (market[l.coin]) count[l.coin] = (count[l.coin] || 0) + 1;
+  const coins = Object.keys(count).sort((a, b) => count[b] - count[a]).slice(0, MAX_PRICES);
+  await Promise.all(coins.map(async (c) => {
+    const rows = await hl({ type: 'candleSnapshot', req: { coin: market[c].name, interval: '1h', startTime: hour, endTime: hour + H - 1 } });
+    const row = Array.isArray(rows) ? rows.find((x) => x?.t === hour) : null, p = Number(row?.o) / market[c].per;
+    if (p > 0) out[c] = p;
+  }));
+  return out;
+}
+
+export async function checkPrices(detail, publishedTs) {
+  const market = hlCoins(await hl({ type: 'metaAndAssetCtxs' })), hour = Math.floor(publishedTs / H) * H;
+  const l = checkLevels(detail.levels, await pricesThen(detail.levels, market, hour)), c = checkReasons(detail.coins, market);
+  const dropped = { ...detail.dropped, ...(l.removed && { levels_too_far: l.removed }), ...(c.removed && { reasons_wrong_price: c.removed }) };
+  return { ...detail, levels: l.levels, coins: c.coins, dropped, price_source: 'Hyperliquid, opening price of the hour', price_ts: l.levels.some((x) => x.checked) ? hour : null };
 }
 
 // ---- one reading per hour at most -----------------------------------------------------------------------------------
@@ -123,13 +167,6 @@ async function readVideo(env, video) {
   const d = normalizeDetail(raw);
   if (!d) throw new Error('The answer has no summary or no Bitcoin view');
   return d;
-}
-
-async function readPrices() {
-  try {
-    const res = await fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'metaAndAssetCtxs' }) });
-    return res.ok ? hlPrices(await res.json()) : {};
-  } catch { return {}; }   // no price: the levels stay, marked as not checked
 }
 
 // The hourly run: the second reading waits for the first and runs only when the first had nothing to read. So the two
@@ -156,10 +193,7 @@ export async function runFoufiDetail(env, { now = Date.now() } = {}) {
   if (!mine) return { status: 'taken' };
   let status = 'ok', detail = null, error = null;
   try {
-    detail = await readVideo(env, video);
-    const { levels, removed } = checkLevels(detail.levels, await readPrices());
-    detail.levels = levels; detail.price_ts = levels.some((l) => l.checked) ? Date.now() : null;
-    if (removed) detail.dropped.levels_too_far = removed;
+    detail = await checkPrices(await readVideo(env, video), video.published_ts);
   } catch (e) { status = 'error'; detail = null; error = String(e?.message || e).slice(0, 400); }
   await env.DB.prepare('UPDATE foufi_detail SET status = ?, detail_json = ?, error_message = ?, updated_ts = ? WHERE video_id = ?')
     .bind(status, detail && JSON.stringify(detail), error, now, video.video_id).run();
