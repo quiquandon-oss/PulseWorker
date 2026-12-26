@@ -90,7 +90,16 @@ describe('the hourly run', () => {
     const add = (id, published, fetched) => db.prepare('INSERT INTO foufi_digest VALUES (?,?,?,?)').run(id, published, 'https://www.youtube.com/watch?v=' + id, fetched);
     return { db, calls, add, env: { DB, GEMINI_API_KEY: 'dummy', FOUFI_DETAIL: '1' }, row: (id) => db.prepare('SELECT * FROM foufi_detail WHERE video_id=?').get(id) };
   };
-  const gemini = (text, more = {}) => () => ({ ok: true, json: async () => ({ candidates: [{ finishReason: 'STOP', content: { parts: [{ thought: true, text: 'thinking' }, { text }] }, ...more }] }) });
+  // Google's stream: thinking notes first, then the answer in pieces, then the reason why it ended.
+  const part = (p, more = {}) => ({ candidates: [{ content: { parts: [p] }, ...more }] });
+  const sse = (parts, end = '\r\n\r\n') => parts.map((p) => 'data: ' + JSON.stringify(p) + end).join('');
+  // cut: the network cuts the bytes at any place, also inside a letter such as é.
+  const stream = (text, cut = 7) => () => {
+    const bytes = new TextEncoder().encode(text);
+    return new Response(new ReadableStream({ start(c) { for (let i = 0; i < bytes.length; i += cut) c.enqueue(bytes.slice(i, i + cut)); c.close(); } }), { status: 200 });
+  };
+  const parts = (text, more = {}) => [part({ thought: true, text: 'thinking {"' }), part({ text: text.slice(0, 40) }), part({ text: text.slice(40) }), part({ text: '' }, { finishReason: 'STOP', ...more })];
+  const gemini = (text, more = {}) => stream(sse(parts(text, more)), 997);
 
   it('does nothing without the switch: no table read, no request', async () => {
     const s = setup(gemini('{}'));
@@ -104,7 +113,8 @@ describe('the hourly run', () => {
     expect((await runFoufiDetail(s.env, { now: NOW })).video_id).toBe('new');
     const r = s.row('new'), d = JSON.parse(r.detail_json);
     expect([r.status, r.attempts, d.levels.length, d.levels[0].kind, d.dropped.levels_too_far]).toEqual(['ok', 1, 1, 'resistance', 1]);
-    expect(JSON.parse(s.calls[0][1].body).generationConfig.responseMimeType).toBe('application/json');
+    expect(s.calls[0][0]).toMatch(/:streamGenerateContent\?alt=sse$/);
+    expect(JSON.parse(s.calls[0][1].body).generationConfig).toEqual({ responseMimeType: 'application/json', thinkingConfig: { includeThoughts: true } });
     expect((await runFoufiDetail(s.env, { now: NOW })).video_id).toBe('older');
     expect(await runFoufiDetail(s.env, { now: NOW })).toEqual({ status: 'nothing_to_do' });
   });
@@ -125,6 +135,66 @@ describe('the hourly run', () => {
   it('reads a video of the last three days that was missed, for example over a holiday', async () => {
     const s = setup(gemini(JSON.stringify(answer()))); s.add('missed', NOW - 71 * H, NOW - 70 * H);
     expect(await runFoufiDetail(s.env, { now: NOW })).toMatchObject({ status: 'ok', video_id: 'missed' });
+  });
+  it('puts the answer together wherever the network cuts it, also inside a letter', async () => {
+    const text = JSON.stringify(answer({ quotes: [{ fr: 'ça va être très élevé 🚀', t: '08:00' }] }));
+    for (const end of ['\n\n', '\r\n\r\n', '\r\r']) for (const cut of [1, 2, 3, 5, 1000000]) {
+      const s = setup(stream(': hello' + end + sse(parts(text), end), cut)); s.add('v', NOW - 2 * H, NOW - H);
+      expect((await runFoufiDetail(s.env, { now: NOW })).status).toBe('ok');
+      expect(JSON.parse(s.row('v').detail_json).quotes[0].fr).toBe('ça va être très élevé 🚀');
+      expect(s.row('v').detail_json).not.toContain('thinking');
+    }
+    // Without the empty line after the last part.
+    const s = setup(stream(sse(parts(text)).trimEnd())); s.add('v', NOW - 2 * H, NOW - H);
+    expect((await runFoufiDetail(s.env, { now: NOW })).status).toBe('ok');
+  });
+  it('never saves half an answer and says what happened and when', async () => {
+    const all = parts(JSON.stringify(answer()));
+    const broken = () => { let n = 0; return new Response(new ReadableStream({ pull(c) { if (n++) c.error(new Error('connection lost')); else c.enqueue(new TextEncoder().encode(sse(all.slice(0, 1)))); } })); };
+    for (const [reply, why] of [
+      [stream(sse(all.slice(0, 3))), /cut off \[after 0 s, first part after 0 s\]/],   // complete text, but no "STOP"
+      [stream(sse(all.slice(0, 2))), /cut off/], [stream(''), /cut off .*nothing had arrived/],
+      [stream(sse([all[0], { error: { code: 503, message: 'busy' } }])), /^Gemini API 503 \[/],
+      [stream(sse([{ promptFeedback: { blockReason: 'SAFETY' } }])), /refused: SAFETY/],
+      [stream('data: {"candidates"\n\n'), /broken/], [broken, /^The connection to Gemini failed .*first part/],
+      [() => new Response('error code: 524', { status: 524 }), /^Gemini API 524 \[.*nothing had arrived/],
+    ]) {
+      const s = setup(reply); s.add('v', NOW - 2 * H, NOW - H);
+      expect((await runFoufiDetail(s.env, { now: NOW })).status).toBe('error');
+      expect(s.row('v')).toMatchObject({ status: 'error', attempts: 1, detail_json: null });
+      expect(s.row('v').error_message).toMatch(why);
+      expect(s.row('v').error_message).not.toContain('dummy');
+    }
+  });
+  it('saves only our own fixed words, never a text of Google', async () => {
+    const SECRET = 'AIzaDUMMYSECRET', PROMPT = 'Watch this French crypto video', URL_ = 'youtube.com/watch', all = parts(JSON.stringify(answer()));
+    const leak = `${SECRET} ${PROMPT} https://www.${URL_}?v=v`;
+    const json = (status, error) => () => new Response(JSON.stringify({ error }), { status });
+    const throws = (e) => () => { throw e; };
+    for (const [reply, why] of [
+      [() => new Response(leak, { status: 500 }), /^Gemini API 500 \[/],
+      [json(400, { code: 400, status: 'INVALID_ARGUMENT', message: leak }), /^Gemini API 400, INVALID_ARGUMENT \[/],
+      [json(403, { code: 403, status: leak, message: leak }), /^Gemini API 403 \[/],
+      [json(429, { status: 'RESOURCE_EXHAUSTED', message: leak, details: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', x: leak }] }), /^Gemini API 429, RESOURCE_EXHAUSTED, limit per day \[/],
+      [stream(sse([all[0], { error: { code: 503, status: 'UNAVAILABLE', message: leak } }])), /^Gemini API 503, UNAVAILABLE \[/],
+      [stream(sse([{ error: { code: leak, status: leak, message: leak } }])), /^Gemini API without a number \[/],
+      [stream(sse([{ promptFeedback: { blockReason: leak } }])), /^Gemini refused: unknown reason \[/],
+      [stream(sse(parts(JSON.stringify(answer()), { finishReason: leak }))), /^Gemini stopped early: unknown reason \[/],
+      [stream('data: ' + leak + '\n\n'), /^A part of the answer is broken \[/],
+      [stream(sse(parts(leak + leak))), /^The answer is not valid JSON$/],
+      [throws(new Error(leak)), /^The connection to Gemini failed \[/], [throws(leak), /^The connection to Gemini failed \[/],
+    ]) {
+      const s = setup(reply); s.env.GEMINI_API_KEY = SECRET; s.add('v', NOW - 2 * H, NOW - H);
+      const out = await runFoufiDetail(s.env, { now: NOW }), saved = s.row('v').error_message;
+      expect(saved).toMatch(why); expect(out.error).toBe(saved);
+      for (const x of [SECRET, PROMPT, URL_]) expect(JSON.stringify([out, s.row('v')])).not.toContain(x);
+    }
+  });
+  it('stops waiting by itself and saves that as an error', async () => {
+    const s = setup(() => null); s.add('v', NOW - 2 * H, NOW - H);
+    vi.stubGlobal('fetch', async (u, { signal }) => new Response(new ReadableStream({ start(c) { signal.addEventListener('abort', () => c.error(signal.reason)); } })));
+    expect(await runFoufiDetail(s.env, { now: NOW, maxWait: 30 })).toMatchObject({ status: 'error', error: expect.stringMatching(/^No full answer in time .*nothing had arrived/) });
+    expect(s.row('v').status).toBe('error');
   });
   it('stops after three failed attempts', async () => {
     for (const reply of [() => ({ ok: false, status: 429, text: async () => 'limit' }), gemini('not json'), gemini(JSON.stringify(answer()), { finishReason: 'MAX_TOKENS' })]) {
