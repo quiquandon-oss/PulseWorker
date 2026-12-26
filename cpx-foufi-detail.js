@@ -154,6 +154,18 @@ export async function checkPrices(detail, publishedTs) {
 // thinking phase (includeThoughts) come first, so the first part does not wait for the answer. They are not kept.
 const MAX_WAIT = 10 * MIN;  // the hourly run may take 15 minutes; a stop from here is saved as an error
 
+// Errors are saved, so they hold only fixed words from here: never a text of Google, which could repeat a key, the question
+// or the address of the video. Everything that is not a Fault gets one general sentence.
+class Fault extends Error {}
+const known = (v, words) => (words.includes(v) ? v : null);
+const GOOGLE_CODES = ['INVALID_ARGUMENT', 'FAILED_PRECONDITION', 'PERMISSION_DENIED', 'UNAUTHENTICATED', 'NOT_FOUND', 'RESOURCE_EXHAUSTED', 'CANCELLED', 'INTERNAL', 'UNAVAILABLE', 'DEADLINE_EXCEEDED'];
+const STOPS = ['MAX_TOKENS', 'SAFETY', 'RECITATION', 'LANGUAGE', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'OTHER'];
+function googleFault(status, error, body = '') {
+  const http = Number.isInteger(status) && status >= 100 && status <= 599 ? status : 'without a number';
+  const limit = /PerDay/.test(body) ? 'limit per day' : /PerMinute/.test(body) ? 'limit per minute' : null;
+  return new Fault(['Gemini API ' + http, known(error?.status, GOOGLE_CODES), limit].filter(Boolean).join(', '));
+}
+
 // Calls onPart for each part of the stream, wherever the network cuts it.
 async function readStream(body, onPart) {
   const reader = body.getReader(), decoder = new TextDecoder();
@@ -162,7 +174,7 @@ async function readStream(body, onPart) {
     const data = event.split(/\r\n|\n|\r/).filter((l) => l.startsWith('data:')).map((l) => l.slice(5)).join('\n').trim();
     if (!data) return;
     let part;
-    try { part = JSON.parse(data); } catch { throw new Error('A part of the answer is broken'); }
+    try { part = JSON.parse(data); } catch { throw new Fault('A part of the answer is broken'); }
     onPart(part);
   };
   for (;;) {
@@ -189,25 +201,31 @@ async function readVideo(env, video, maxWait) {
       }),
       signal: AbortSignal.timeout(maxWait),
     });
-    if (!res.ok) throw new Error(`Gemini API ${res.status}: ${(await res.text()).slice(0, 300)}`);
+    if (!res.ok) {
+      const body = await res.text().catch(() => '');
+      let error = null;
+      try { error = JSON.parse(body)?.error; } catch { /* not JSON, for example "error code: 524" */ }
+      throw googleFault(res.status, error, body);
+    }
     await readStream(res.body, (part) => {
       first ??= Date.now();
-      if (part?.error) throw new Error(`Gemini API ${part.error.code}: ${String(part.error.message).slice(0, 200)}`);
-      if (part?.promptFeedback?.blockReason) throw new Error('Gemini refused: ' + part.promptFeedback.blockReason);
+      if (part?.error) throw googleFault(part.error.code, part.error, JSON.stringify(part.error));
+      if (part?.promptFeedback?.blockReason) throw new Fault('Gemini refused: ' + (known(part.promptFeedback.blockReason, STOPS) || 'unknown reason'));
       const c = part?.candidates?.[0];
       answer += (c?.content?.parts || []).filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
       finish = c?.finishReason || finish;
     });
     // A stream that ends without "STOP" was cut: half an answer is never saved, even if it can be read.
-    if (finish !== 'STOP') throw new Error(finish ? 'Gemini stopped early: ' + finish : 'The answer was cut off');
+    if (finish !== 'STOP') throw new Fault(finish ? 'Gemini stopped early: ' + (known(finish, STOPS) || 'unknown reason') : 'The answer was cut off');
   } catch (e) {
     const s = (t) => Math.round((t - start) / 1000) + ' s';
-    throw new Error(`${e?.message || e} [after ${s(Date.now())}, ${first ? 'first part after ' + s(first) : 'nothing had arrived'}]`);
+    const why = e instanceof Fault ? e.message : e?.name === 'TimeoutError' ? 'No full answer in time' : 'The connection to Gemini failed';
+    throw new Fault(`${why} [after ${s(Date.now())}, ${first ? 'first part after ' + s(first) : 'nothing had arrived'}]`);
   }
   let raw;
-  try { raw = JSON.parse(answer); } catch { throw new Error('The answer is not valid JSON'); }
+  try { raw = JSON.parse(answer); } catch { throw new Fault('The answer is not valid JSON'); }
   const d = normalizeDetail(raw);
-  if (!d) throw new Error('The answer has no summary or no Bitcoin view');
+  if (!d) throw new Fault('The answer has no summary or no Bitcoin view');
   return d;
 }
 
@@ -236,7 +254,7 @@ export async function runFoufiDetail(env, { now = Date.now(), maxWait = MAX_WAIT
   let status = 'ok', detail = null, error = null;
   try {
     detail = await checkPrices(await readVideo(env, video, maxWait), video.published_ts);
-  } catch (e) { status = 'error'; detail = null; error = String(e?.message || e).slice(0, 400); }
+  } catch (e) { status = 'error'; detail = null; error = e instanceof Fault ? e.message : 'A fault in our own program'; }
   await env.DB.prepare('UPDATE foufi_detail SET status = ?, detail_json = ?, error_message = ?, updated_ts = ? WHERE video_id = ?')
     .bind(status, detail && JSON.stringify(detail), error, now, video.video_id).run();
   return { status, video_id: video.video_id, error };

@@ -154,10 +154,10 @@ describe('the hourly run', () => {
     for (const [reply, why] of [
       [stream(sse(all.slice(0, 3))), /cut off \[after 0 s, first part after 0 s\]/],   // complete text, but no "STOP"
       [stream(sse(all.slice(0, 2))), /cut off/], [stream(''), /cut off .*nothing had arrived/],
-      [stream(sse([all[0], { error: { code: 503, message: 'busy' } }])), /Gemini API 503: busy/],
+      [stream(sse([all[0], { error: { code: 503, message: 'busy' } }])), /^Gemini API 503 \[/],
       [stream(sse([{ promptFeedback: { blockReason: 'SAFETY' } }])), /refused: SAFETY/],
-      [stream('data: {"candidates"\n\n'), /broken/], [broken, /connection lost .*first part/],
-      [() => new Response('error code: 524', { status: 524 }), /Gemini API 524: error code: 524 .*nothing had arrived/],
+      [stream('data: {"candidates"\n\n'), /broken/], [broken, /^The connection to Gemini failed .*first part/],
+      [() => new Response('error code: 524', { status: 524 }), /^Gemini API 524 \[.*nothing had arrived/],
     ]) {
       const s = setup(reply); s.add('v', NOW - 2 * H, NOW - H);
       expect((await runFoufiDetail(s.env, { now: NOW })).status).toBe('error');
@@ -166,10 +166,34 @@ describe('the hourly run', () => {
       expect(s.row('v').error_message).not.toContain('dummy');
     }
   });
+  it('saves only our own fixed words, never a text of Google', async () => {
+    const SECRET = 'AIzaDUMMYSECRET', PROMPT = 'Watch this French crypto video', URL_ = 'youtube.com/watch', all = parts(JSON.stringify(answer()));
+    const leak = `${SECRET} ${PROMPT} https://www.${URL_}?v=v`;
+    const json = (status, error) => () => new Response(JSON.stringify({ error }), { status });
+    const throws = (e) => () => { throw e; };
+    for (const [reply, why] of [
+      [() => new Response(leak, { status: 500 }), /^Gemini API 500 \[/],
+      [json(400, { code: 400, status: 'INVALID_ARGUMENT', message: leak }), /^Gemini API 400, INVALID_ARGUMENT \[/],
+      [json(403, { code: 403, status: leak, message: leak }), /^Gemini API 403 \[/],
+      [json(429, { status: 'RESOURCE_EXHAUSTED', message: leak, details: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', x: leak }] }), /^Gemini API 429, RESOURCE_EXHAUSTED, limit per day \[/],
+      [stream(sse([all[0], { error: { code: 503, status: 'UNAVAILABLE', message: leak } }])), /^Gemini API 503, UNAVAILABLE \[/],
+      [stream(sse([{ error: { code: leak, status: leak, message: leak } }])), /^Gemini API without a number \[/],
+      [stream(sse([{ promptFeedback: { blockReason: leak } }])), /^Gemini refused: unknown reason \[/],
+      [stream(sse(parts(JSON.stringify(answer()), { finishReason: leak }))), /^Gemini stopped early: unknown reason \[/],
+      [stream('data: ' + leak + '\n\n'), /^A part of the answer is broken \[/],
+      [stream(sse(parts(leak + leak))), /^The answer is not valid JSON$/],
+      [throws(new Error(leak)), /^The connection to Gemini failed \[/], [throws(leak), /^The connection to Gemini failed \[/],
+    ]) {
+      const s = setup(reply); s.env.GEMINI_API_KEY = SECRET; s.add('v', NOW - 2 * H, NOW - H);
+      const out = await runFoufiDetail(s.env, { now: NOW }), saved = s.row('v').error_message;
+      expect(saved).toMatch(why); expect(out.error).toBe(saved);
+      for (const x of [SECRET, PROMPT, URL_]) expect(JSON.stringify([out, s.row('v')])).not.toContain(x);
+    }
+  });
   it('stops waiting by itself and saves that as an error', async () => {
     const s = setup(() => null); s.add('v', NOW - 2 * H, NOW - H);
     vi.stubGlobal('fetch', async (u, { signal }) => new Response(new ReadableStream({ start(c) { signal.addEventListener('abort', () => c.error(signal.reason)); } })));
-    expect(await runFoufiDetail(s.env, { now: NOW, maxWait: 30 })).toMatchObject({ status: 'error', error: expect.stringMatching(/timeout.*nothing had arrived/i) });
+    expect(await runFoufiDetail(s.env, { now: NOW, maxWait: 30 })).toMatchObject({ status: 'error', error: expect.stringMatching(/^No full answer in time .*nothing had arrived/) });
     expect(s.row('v').status).toBe('error');
   });
   it('stops after three failed attempts', async () => {
