@@ -179,10 +179,10 @@ export async function detailAfterFirst(env, first, opts) {
 // Off unless the owner sets FOUFI_DETAIL = "1". With the switch off it reads no table and calls nobody.
 export async function runFoufiDetail(env, { now = Date.now() } = {}) {
   if (env.FOUFI_DETAIL !== '1' || !env.GEMINI_API_KEY) return { status: 'off' };
-  // The newest video of the last 36 hours that the first reading finished at least 30 minutes ago.
+  // The newest video of the last 72 hours (a holiday or a fault must not lose a video) that the first reading finished at least 30 minutes ago.
   const video = await env.DB.prepare(`SELECT f.video_id, f.published_ts, f.url FROM foufi_digest f LEFT JOIN foufi_detail d ON d.video_id = f.video_id
     WHERE f.published_ts > ? AND f.fetched_ts < ? AND (d.video_id IS NULL OR (d.status <> 'ok' AND d.attempts < ?)) ORDER BY f.published_ts DESC LIMIT 1`)
-    .bind(now - 36 * H, now - 30 * MIN, MAX_ATTEMPTS).first();
+    .bind(now - 72 * H, now - 30 * MIN, MAX_ATTEMPTS).first();
   if (!video) return { status: 'nothing_to_do' };
   // Counted before the call, so a run that is cut off also uses one of the three attempts.
   // One statement, so of two runs at the same time only one gets the row back and may ask Gemini.

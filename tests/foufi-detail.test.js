@@ -118,9 +118,13 @@ describe('the hourly run', () => {
   });
   it('waits 30 minutes after the first reading and leaves old videos alone', async () => {
     const s = setup(gemini(JSON.stringify(answer())));
-    s.add('fresh', NOW - H, NOW - 60000); s.add('old', NOW - 40 * H, NOW - 39 * H);
+    s.add('fresh', NOW - H, NOW - 60000); s.add('old', NOW - 73 * H, NOW - 70 * H);
     expect(await runFoufiDetail(s.env, { now: NOW })).toEqual({ status: 'nothing_to_do' });
     expect(s.calls).toEqual([]);
+  });
+  it('reads a video of the last three days that was missed, for example over a holiday', async () => {
+    const s = setup(gemini(JSON.stringify(answer()))); s.add('missed', NOW - 71 * H, NOW - 70 * H);
+    expect(await runFoufiDetail(s.env, { now: NOW })).toMatchObject({ status: 'ok', video_id: 'missed' });
   });
   it('stops after three failed attempts', async () => {
     for (const reply of [() => ({ ok: false, status: 429, text: async () => 'limit' }), gemini('not json'), gemini(JSON.stringify(answer()), { finishReason: 'MAX_TOKENS' })]) {
