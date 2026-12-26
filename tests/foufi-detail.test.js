@@ -110,10 +110,25 @@ describe('the hourly run', () => {
   it('stops after three failed attempts', async () => {
     for (const reply of [() => ({ ok: false, status: 429, text: async () => 'limit' }), gemini('not json'), gemini(JSON.stringify(answer()), { finishReason: 'MAX_TOKENS' })]) {
       const s = setup(reply); s.add('v', NOW - 2 * H, NOW - H);
-      for (let i = 0; i < MAX_ATTEMPTS + 2; i++) await runFoufiDetail(s.env, { now: NOW });
+      for (let i = 0; i < MAX_ATTEMPTS + 2; i++) await runFoufiDetail(s.env, { now: NOW + i * H });
       expect(s.calls.length).toBe(MAX_ATTEMPTS);
       expect(s.row('v')).toMatchObject({ status: 'error', attempts: 3, detail_json: null });
     }
+  });
+  it('asks Gemini once per hour and three times in all when many runs overlap', async () => {
+    const s = setup(() => ({ ok: false, status: 503, text: async () => 'busy' })); s.add('v', NOW - 2 * H, NOW - H);
+    for (let h = 0; h < 5; h++) {
+      const r = await Promise.all(Array.from({ length: 6 }, () => runFoufiDetail(s.env, { now: NOW + h * H })));
+      expect(r.filter((x) => x.status === 'error').length).toBe(h < MAX_ATTEMPTS ? 1 : 0);
+      expect(s.calls.length).toBe(Math.min(h + 1, MAX_ATTEMPTS));
+    }
+    expect(s.row('v').attempts).toBe(MAX_ATTEMPTS);
+  });
+  it('a good answer is never read again by an overlapping run', async () => {
+    const s = setup(gemini(JSON.stringify(answer()))); s.add('v', NOW - 2 * H, NOW - H);
+    await Promise.all([runFoufiDetail(s.env, { now: NOW }), runFoufiDetail(s.env, { now: NOW })]);
+    expect(s.calls.filter(([u]) => u.includes('generativelanguage')).length).toBe(1);
+    expect(s.row('v')).toMatchObject({ status: 'ok', attempts: 1 });
   });
   it('keeps the levels, not checked, when there is no price', async () => {
     const s = setup(gemini(JSON.stringify(answer()))); s.add('v', NOW - 2 * H, NOW - H);

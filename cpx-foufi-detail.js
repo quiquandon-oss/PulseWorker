@@ -148,9 +148,12 @@ export async function runFoufiDetail(env, { now = Date.now() } = {}) {
     .bind(now - 36 * H, now - 30 * MIN, MAX_ATTEMPTS).first();
   if (!video) return { status: 'nothing_to_do' };
   // Counted before the call, so a run that is cut off also uses one of the three attempts.
-  await env.DB.prepare(`INSERT INTO foufi_detail (video_id, status, attempts, model, updated_ts) VALUES (?, 'running', 1, ?, ?)
-    ON CONFLICT(video_id) DO UPDATE SET status = 'running', attempts = attempts + 1, model = excluded.model, updated_ts = excluded.updated_ts`)
-    .bind(video.video_id, DETAIL_MODEL, now).run();
+  // One statement, so of two runs at the same time only one gets the row back and may ask Gemini.
+  const mine = await env.DB.prepare(`INSERT INTO foufi_detail (video_id, status, attempts, model, updated_ts) VALUES (?, 'running', 1, ?, ?)
+    ON CONFLICT(video_id) DO UPDATE SET status = 'running', attempts = attempts + 1, model = excluded.model, updated_ts = excluded.updated_ts
+    WHERE status <> 'ok' AND attempts < ? AND updated_ts < ? RETURNING attempts`)
+    .bind(video.video_id, DETAIL_MODEL, now, MAX_ATTEMPTS, now - 30 * MIN).first();
+  if (!mine) return { status: 'taken' };
   let status = 'ok', detail = null, error = null;
   try {
     detail = await readVideo(env, video);
@@ -159,6 +162,6 @@ export async function runFoufiDetail(env, { now = Date.now() } = {}) {
     if (removed) detail.dropped.levels_too_far = removed;
   } catch (e) { status = 'error'; detail = null; error = String(e?.message || e).slice(0, 400); }
   await env.DB.prepare('UPDATE foufi_detail SET status = ?, detail_json = ?, error_message = ?, updated_ts = ? WHERE video_id = ?')
-    .bind(status, detail && JSON.stringify(detail), error, Date.now(), video.video_id).run();
+    .bind(status, detail && JSON.stringify(detail), error, now, video.video_id).run();
   return { status, video_id: video.video_id, error };
 }
