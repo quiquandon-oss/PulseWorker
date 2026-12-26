@@ -2,7 +2,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { MAX_ATTEMPTS, checkLevels, detailPrompt, hlPrices, normalizeDetail, runFoufiDetail } from '../cpx-foufi-detail.js';
+import { MAX_ATTEMPTS, checkLevels, detailAfterFirst, detailPrompt, hlPrices, normalizeDetail, runFoufiDetail } from '../cpx-foufi-detail.js';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
 const sql = (f) => readFileSync(new URL('../db/' + f, import.meta.url), 'utf8');
@@ -92,6 +92,14 @@ describe('the hourly run', () => {
     expect(JSON.parse(s.calls[0][1].body).generationConfig.responseMimeType).toBe('application/json');
     expect((await runFoufiDetail(s.env, { now: NOW })).video_id).toBe('older');
     expect(await runFoufiDetail(s.env, { now: NOW })).toEqual({ status: 'nothing_to_do' });
+  });
+  it('never asks Gemini in an hour in which the first reading worked or failed', async () => {
+    const s = setup(gemini(JSON.stringify(answer()))); s.add('v', NOW - 2 * H, NOW - H);
+    for (const first of [{ ok: true, status: 'ok' }, { ok: true, status: 'error' }, { ok: false, error: 'YouTube RSS 503' }]) {
+      expect(await detailAfterFirst(s.env, Promise.resolve(first), { now: NOW })).toEqual({ status: 'first_reading_busy' });
+    }
+    expect(s.calls).toEqual([]);
+    expect((await detailAfterFirst(s.env, Promise.resolve({ ok: true, skipped: true }), { now: NOW })).status).toBe('ok');
   });
   it('waits 30 minutes after the first reading and leaves old videos alone', async () => {
     const s = setup(gemini(JSON.stringify(answer())));

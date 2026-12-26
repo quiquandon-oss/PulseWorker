@@ -132,11 +132,17 @@ async function readPrices() {
   } catch { return {}; }   // no price: the levels stay, marked as not checked
 }
 
+// The hourly run: the second reading waits for the first and runs only when the first had nothing to read. So the two
+// never use the free limit in the same hour, and the first reading always goes before.
+export async function detailAfterFirst(env, first, opts) {
+  if (env.FOUFI_DETAIL !== '1') return { status: 'off' };
+  return (await first)?.skipped === true ? runFoufiDetail(env, opts) : { status: 'first_reading_busy' };
+}
+
 // Off unless the owner sets FOUFI_DETAIL = "1". With the switch off it reads no table and calls nobody.
 export async function runFoufiDetail(env, { now = Date.now() } = {}) {
   if (env.FOUFI_DETAIL !== '1' || !env.GEMINI_API_KEY) return { status: 'off' };
-  // The newest video of the last 36 hours that the first reading finished at least 30 minutes ago: the two readings
-  // never use the free limit in the same minute.
+  // The newest video of the last 36 hours that the first reading finished at least 30 minutes ago.
   const video = await env.DB.prepare(`SELECT f.video_id, f.published_ts, f.url FROM foufi_digest f LEFT JOIN foufi_detail d ON d.video_id = f.video_id
     WHERE f.published_ts > ? AND f.fetched_ts < ? AND (d.video_id IS NULL OR (d.status <> 'ok' AND d.attempts < ?)) ORDER BY f.published_ts DESC LIMIT 1`)
     .bind(now - 36 * H, now - 30 * MIN, MAX_ATTEMPTS).first();
