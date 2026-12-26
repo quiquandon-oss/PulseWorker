@@ -1,4 +1,5 @@
 import { handleCryptoPredictContextApi } from './cpx-context-api.js';
+import { runFoufiDetail } from './cpx-foufi-detail.js';
 import { PRIVATE_ROUTES, passkeyGate } from './cpx-passkey.js';
 import { CAPTURE, FRED_HEADERS, collectExtra, fredReadDue, lastFredReads, rawTap, storeRaw } from './cpx-raw.js';
 // worker.js — Cloudflare Worker backend for CryptoPulse, exclusively.
@@ -2238,6 +2239,8 @@ export default {
       ctx.waitUntil(checkCoinCatalysts(env));
     } else if (event.cron === '0 * * * *') {
       ctx.waitUntil(checkFoufiDigest(env));
+      // Second, detailed reading for CryptoPredict X: inert unless the owner sets FOUFI_DETAIL = "1" (cpx-foufi-detail.js).
+      ctx.waitUntil(runFoufiDetail(env).catch(e => console.error('Foufi detail failed:', e.message)));
       ctx.waitUntil(snapshotHyperliquidOi(env).catch(e => console.error('Hyperliquid OI snapshot failed:', e.message)));
       ctx.waitUntil(computeRiskRegimeReading(env).catch(e => console.error('Risk Regime Shock reading failed:', e.message)));
       ctx.waitUntil(snapshotResearchSources(env).catch(e => console.error('Research source snapshots failed:', e.message)));

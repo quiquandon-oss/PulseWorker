@@ -1,0 +1,158 @@
+// Second, more detailed reading of each Foufi video for the CryptoPredict X app (owner decision 208, off by default).
+// The first reading (checkFoufiDigest in worker.js) stays exactly as it is: its Bitcoin score feeds the V1 composite.
+// This one uses the same free Gemini key and model, one hour later, and writes only to its own table foufi_detail.
+// Rules: the AI only reports what Foufi says or shows; the program adds the real price and decides support or
+// resistance. Nothing here is used in a score or a forecast.
+export const DETAIL_VERSION = 'foufi-detail-1';
+export const DETAIL_MODEL = 'gemini-3.6-flash';   // the "lite" model gave a wrong Bitcoin price in the test of 26 Dec 2026
+const MIN = 60000, H = 60 * MIN;
+export const MAX_ATTEMPTS = 3;
+
+export const detailPrompt = (publishedTs) => `Watch this French crypto video by the analyst "Foufi", picture and sound. It was published on ${new Date(publishedTs).toISOString().slice(0, 10)}. Write down only what he says or shows. Add no outside knowledge. If he does not say something, use null or an empty list. Write in simple English, except the quotes. Give the time (mm:ss, or h:mm:ss) for each item; if you do not know the time, leave the item out.
+
+Answer with one JSON object with these fields:
+- kind: "morning", "evening", "week" or "month". Decide from the content: a review of a full week or month is "week" or "month".
+- summary: 2 short sentences for a person who is new to crypto.
+- views: his Bitcoin view for each time frame that he talks about. Keep the time frames apart: he can be negative for days and positive for months. [{"frame":"days|weeks|months","score":-2 to 2,"reason":"...","t":"12:34"}]
+- coins: every other coin that he talks about or shows on its own chart, not a coin that is only visible in a table or a heatmap. The score is his view of that coin, never the ETF flow alone; use null if he gives no view. [{"coin":"ETH","score":-2 to 2 or null,"frame":"days|weeks|months","reason":"...","t":"12:34"}]
+- markets: every traditional market that he talks about (stock indices, single stocks, gold, silver, oil, gas, dollar, currencies, interest rates). [{"name":"Nasdaq","now":"...","expects":"... or null","for_crypto":"up|down|none|null","t":"12:34"}]
+- levels: every price that he names or points at on a chart, for all coins and markets. Read the number exactly as he says it or as the screen shows it, in US dollars; never round, calculate or guess it. kind: "support" (should hold), "resistance" (hard to pass), "target" (where he thinks it can go) or "invalidation" (his idea is wrong there). [{"coin":"BTC","price":0,"kind":"...","frame":"days|weeks|months|null","from":"said|shown|both","t":"12:34"}]
+- conditions: each "if this happens, then he expects that". [{"coin":"BTC or MARKET","if":"...","then":"...","wrong_if":"... or null","t":"12:34"}]
+- drivers: what moves the market. type: "macro" (inflation, jobs, interest rates, central banks), "company" (one company or fund), "geopolitics" (war, trade, sanctions, elections, a law, words of a politician), "stocks" (the stock market in general), "crypto" (options, liquidations, ETF flows, large holders, a hack) or "chart" (only a chart pattern). Never put politics under "macro". [{"type":"...","effect":"up|down|mixed","lasts":"hours|days|weeks|months|null","text":"one short sentence","t":"12:34"}]
+- events: coming events that he names. [{"date":"YYYY-MM-DD or null","text":"...","t":"12:34"}]
+- indicators: chart tools that he uses and what each one shows now. [{"name":"RSI","text":"...","t":"12:34"}]
+- own_action: what he says he does himself with his money: {"text":"...","t":"12:34"} or null.
+- quotes: 2 or 3 short quotes in his exact French words, at most 200 characters each, that show his Bitcoin view. Do not translate, correct or rebuild a quote. [{"fr":"...","t":"12:34"}]
+- unsure: list of what you could not hear or read well.`;
+
+// ---- checks: keep only well-formed items, never invent one ----------------------------------------------------------
+const FRAMES = ['days', 'weeks', 'months'], KINDS = ['support', 'resistance', 'target', 'invalidation'];
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const one = (v, allowed) => (allowed.includes(v) ? v : null);
+const text = (v, max = 300) => (typeof v === 'string' && v.trim() && v.trim() !== 'null' && v.trim().length <= max ? v.trim() : null);
+const score = (v) => (Number.isInteger(v) && v >= -2 && v <= 2 ? v : null);
+const time = (v) => {
+  const m = typeof v === 'string' && v.trim().match(/^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})$/);
+  return m && Number(m[2]) <= 59 && Number(m[3]) <= 59 ? v.trim() : null;
+};
+const day = (v) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString().slice(0, 10) === v ? v : null);
+const symbol = (v) => { const s = text(v, 24)?.toUpperCase(); return s && /^[A-Z0-9][A-Z0-9 .&/-]*$/.test(s) ? s : null; };
+
+export function normalizeDetail(raw) {
+  if (!isObj(raw)) return null;
+  const dropped = {};
+  const list = (name, max, make) => {
+    const out = [];
+    for (const x of Array.isArray(raw[name]) ? raw[name] : []) {
+      const y = isObj(x) && time(x.t) && out.length < max ? make(x) : null;
+      if (y) out.push({ ...y, t: time(x.t) }); else dropped[name] = (dropped[name] || 0) + 1;
+    }
+    return out;
+  };
+  const first = (rows, key) => { const seen = new Set(); return rows.filter((r) => !seen.has(r[key]) && seen.add(r[key])); };
+  const own = isObj(raw.own_action) && text(raw.own_action.text) && time(raw.own_action.t) ? { text: text(raw.own_action.text), t: time(raw.own_action.t) } : null;
+  const d = {
+    version: DETAIL_VERSION,
+    kind: one(raw.kind, ['morning', 'evening', 'week', 'month']),
+    summary: text(raw.summary, 700),
+    views: first(list('views', 3, (x) => one(x.frame, FRAMES) && score(x.score) !== null && { frame: x.frame, score: x.score, reason: text(x.reason) }), 'frame'),
+    coins: first(list('coins', 60, (x) => symbol(x.coin) && symbol(x.coin) !== 'BTC' && { coin: symbol(x.coin), score: score(x.score), frame: one(x.frame, FRAMES), reason: text(x.reason) }), 'coin'),
+    markets: list('markets', 30, (x) => text(x.name, 80) && text(x.now) && { name: text(x.name, 80), now: text(x.now), expects: text(x.expects), for_crypto: one(x.for_crypto, ['up', 'down', 'none']) }),
+    levels: list('levels', 80, (x) => symbol(x.coin) && typeof x.price === 'number' && Number.isFinite(x.price) && x.price > 0 && one(x.kind, KINDS)
+      && { coin: symbol(x.coin), price: x.price, kind: x.kind, frame: one(x.frame, FRAMES), from: one(x.from, ['said', 'shown', 'both']) }),
+    conditions: list('conditions', 20, (x) => text(x.if) && text(x.then) && { coin: symbol(x.coin), if: text(x.if), then: text(x.then), wrong_if: text(x.wrong_if) }),
+    drivers: list('drivers', 20, (x) => one(x.type, ['macro', 'company', 'geopolitics', 'stocks', 'crypto', 'chart']) && text(x.text)
+      && { type: x.type, effect: one(x.effect, ['up', 'down', 'mixed']), lasts: one(x.lasts, ['hours', ...FRAMES]), text: text(x.text) }),
+    events: list('events', 15, (x) => text(x.text) && { date: day(x.date), text: text(x.text) }),
+    indicators: list('indicators', 15, (x) => text(x.name, 80) && text(x.text) && { name: text(x.name, 80), text: text(x.text) }),
+    own_action: own,
+    quotes: list('quotes', 3, (x) => text(x.fr, 300) && { fr: text(x.fr, 300) }),
+    unsure: (Array.isArray(raw.unsure) ? raw.unsure : []).map((x) => text(x)).filter(Boolean).slice(0, 10),
+    dropped,
+  };
+  // Without a summary and one Bitcoin view the answer is not usable.
+  return d.summary && d.views.length ? d : null;
+}
+
+// ---- real prices: one free request to Hyperliquid for all coins -----------------------------------------------------
+export function hlPrices(body) {
+  const [meta, ctxs] = Array.isArray(body) ? body : [], out = {};
+  (meta?.universe || []).forEach((u, i) => {
+    const p = Number(ctxs?.[i]?.markPx);
+    if (u.isDelisted || !(p > 0)) return;
+    // Small coins are listed per 1,000 pieces with a small k in front (kPEPE).
+    if (/^k[A-Z]/.test(u.name)) out[u.name.slice(1)] = p / 1000; else out[u.name] = p;
+  });
+  return out;
+}
+
+const NEAR = 0.01;      // closer than 1% to the price: the side is not clear, the word of the AI stays
+const TOO_FAR = 5;      // five times higher or lower than the price: a reading fault, not a level
+// Adds `now` (real price or null) and `checked`. A support above the price becomes a resistance and the other way round;
+// `said` then keeps the first word.
+export function checkLevels(levels, prices) {
+  const out = []; let removed = 0;
+  for (const l of levels) {
+    const now = prices[l.coin] ?? null;
+    if (now === null) { out.push({ ...l, now, checked: false }); continue; }
+    const r = l.price / now;
+    if (r > TOO_FAR || r < 1 / TOO_FAR) { removed++; continue; }
+    const side = r > 1 ? 'resistance' : 'support';
+    const turn = ['support', 'resistance'].includes(l.kind) && Math.abs(r - 1) > NEAR && l.kind !== side;
+    out.push(turn ? { ...l, kind: side, said: l.kind, now, checked: true } : { ...l, now, checked: true });
+  }
+  return { levels: out, removed };
+}
+
+// ---- one reading per hour at most -----------------------------------------------------------------------------------
+async function readVideo(env, video) {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${DETAIL_MODEL}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
+    body: JSON.stringify({
+      contents: [{ parts: [{ file_data: { file_uri: video.url } }, { text: detailPrompt(video.published_ts) }] }],
+      generationConfig: { responseMimeType: 'application/json' },
+    }),
+  });
+  if (!res.ok) throw new Error(`Gemini API ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  const c = (await res.json())?.candidates?.[0];
+  if (c?.finishReason && c.finishReason !== 'STOP') throw new Error('Gemini stopped early: ' + c.finishReason);
+  const answer = (c?.content?.parts || []).filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
+  let raw;
+  try { raw = JSON.parse(answer); } catch { throw new Error('The answer is not valid JSON'); }
+  const d = normalizeDetail(raw);
+  if (!d) throw new Error('The answer has no summary or no Bitcoin view');
+  return d;
+}
+
+async function readPrices() {
+  try {
+    const res = await fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'metaAndAssetCtxs' }) });
+    return res.ok ? hlPrices(await res.json()) : {};
+  } catch { return {}; }   // no price: the levels stay, marked as not checked
+}
+
+// Off unless the owner sets FOUFI_DETAIL = "1". With the switch off it reads no table and calls nobody.
+export async function runFoufiDetail(env, { now = Date.now() } = {}) {
+  if (env.FOUFI_DETAIL !== '1' || !env.GEMINI_API_KEY) return { status: 'off' };
+  // The newest video of the last 36 hours that the first reading finished at least 30 minutes ago: the two readings
+  // never use the free limit in the same minute.
+  const video = await env.DB.prepare(`SELECT f.video_id, f.published_ts, f.url FROM foufi_digest f LEFT JOIN foufi_detail d ON d.video_id = f.video_id
+    WHERE f.published_ts > ? AND f.fetched_ts < ? AND (d.video_id IS NULL OR (d.status <> 'ok' AND d.attempts < ?)) ORDER BY f.published_ts DESC LIMIT 1`)
+    .bind(now - 36 * H, now - 30 * MIN, MAX_ATTEMPTS).first();
+  if (!video) return { status: 'nothing_to_do' };
+  // Counted before the call, so a run that is cut off also uses one of the three attempts.
+  await env.DB.prepare(`INSERT INTO foufi_detail (video_id, status, attempts, model, updated_ts) VALUES (?, 'running', 1, ?, ?)
+    ON CONFLICT(video_id) DO UPDATE SET status = 'running', attempts = attempts + 1, model = excluded.model, updated_ts = excluded.updated_ts`)
+    .bind(video.video_id, DETAIL_MODEL, now).run();
+  let status = 'ok', detail = null, error = null;
+  try {
+    detail = await readVideo(env, video);
+    const { levels, removed } = checkLevels(detail.levels, await readPrices());
+    detail.levels = levels; detail.price_ts = levels.some((l) => l.checked) ? Date.now() : null;
+    if (removed) detail.dropped.levels_too_far = removed;
+  } catch (e) { status = 'error'; detail = null; error = String(e?.message || e).slice(0, 400); }
+  await env.DB.prepare('UPDATE foufi_detail SET status = ?, detail_json = ?, error_message = ?, updated_ts = ? WHERE video_id = ?')
+    .bind(status, detail && JSON.stringify(detail), error, Date.now(), video.video_id).run();
+  return { status, video_id: video.video_id, error };
+}
