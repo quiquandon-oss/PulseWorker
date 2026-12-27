@@ -221,10 +221,24 @@ describe('the hourly run', () => {
   });
   it('keeps the levels, not checked, when there is no price', async () => {
     const s = setup(gemini(JSON.stringify(answer()))); s.add('v', NOW - 2 * H, NOW - H);
-    const f = globalThis.fetch; vi.stubGlobal('fetch', async (u, i) => { if (u.includes('hyperliquid')) throw new Error('down'); return f(u, i); });
-    await runFoufiDetail(s.env, { now: NOW });
+    const f = globalThis.fetch; let asked = 0; vi.stubGlobal('fetch', async (u, i) => { if (u.includes('hyperliquid')) { asked++; throw new Error('down'); } return f(u, i); });
+    await runFoufiDetail(s.env, { now: NOW, waits: [1, 1] });
+    expect(asked).toBe(3);   // never more than three times
     const d = JSON.parse(s.row('v').detail_json);
     expect(d.levels.map((l) => l.checked)).toEqual([false, false]); expect(d.price_ts).toBe(null);
+  });
+  it('asks for the prices again when the first request fails', async () => {
+    for (const fault of [() => { throw new Error('down'); }, () => ({ ok: false, status: 429 }), () => ({ ok: true, json: async () => { throw new Error('not JSON'); } }), () => ({ ok: true, json: async () => ({ error: 'busy' }) })]) {
+      const s = setup(gemini(JSON.stringify(answer()))); s.add('v', NOW - 2 * H, NOW - H);
+      const f = globalThis.fetch, seen = {};
+      // The first two requests of each kind and coin fail, the third one works.
+      vi.stubGlobal('fetch', async (u, i) => { if (!u.includes('hyperliquid')) return f(u, i); seen[i.body] = (seen[i.body] || 0) + 1; return seen[i.body] < 3 ? fault() : f(u, i); });
+      expect(await runFoufiDetail(s.env, { now: NOW, waits: [1, 1] })).toMatchObject({ status: 'ok' });
+      const d = JSON.parse(s.row('v').detail_json);
+      expect(d.levels.map((l) => [l.coin, l.checked])).toEqual([['BTC', true]]); expect(d.dropped.levels_too_far).toBe(1); expect(d.price_ts).toBe(NOW - 2 * H);
+      expect(Object.values(seen)).toEqual([3, 3, 3]);
+      expect(s.calls.filter(([u]) => !u.includes('hyperliquid')).length).toBe(1);   // Gemini is asked only one time
+    }
   });
   it('compares with the price in the hour of the video, not with the price of today', async () => {
     // The price was 120 in the hour of the video and is 100 now: 110 was a correct support.

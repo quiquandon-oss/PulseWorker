@@ -121,29 +121,37 @@ export function checkReasons(coins, market) {
 }
 
 const MAX_PRICES = 12;  // price requests per video; the other coins stay "not checked"
-const hl = async (body) => {
-  try {
-    const res = await fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    return res.ok ? await res.json() : null;
-  } catch { return null; }   // no price: the levels stay, marked as not checked
-};
+const PRICE_WAITS = [2000, 6000];  // a busy or silent price service is asked again after 2 and after 6 seconds
+const PRICE_TIMEOUT = 10000;
+// Both kinds of answer are lists. An empty list is an answer too ("no price in that hour") and is not asked again.
+async function hl(body, waits) {
+  for (let i = 0; ; i++) {
+    try {
+      const res = await fetch('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(PRICE_TIMEOUT) });
+      const answer = res.ok ? await res.json() : null;
+      if (Array.isArray(answer)) return answer;
+    } catch { /* asked again below */ }
+    if (i >= waits.length) return null;   // no price: the levels stay, marked as not checked
+    await new Promise((done) => setTimeout(done, waits[i]));
+  }
+}
 
 // The opening price of the hour in which the video came out.
-async function pricesThen(levels, market, hour) {
+async function pricesThen(levels, market, hour, waits) {
   const count = {}, out = {};
   for (const l of levels) if (market[l.coin]) count[l.coin] = (count[l.coin] || 0) + 1;
   const coins = Object.keys(count).sort((a, b) => count[b] - count[a]).slice(0, MAX_PRICES);
   await Promise.all(coins.map(async (c) => {
-    const rows = await hl({ type: 'candleSnapshot', req: { coin: market[c].name, interval: '1h', startTime: hour, endTime: hour + H - 1 } });
+    const rows = await hl({ type: 'candleSnapshot', req: { coin: market[c].name, interval: '1h', startTime: hour, endTime: hour + H - 1 } }, waits);
     const row = Array.isArray(rows) ? rows.find((x) => x?.t === hour) : null, p = Number(row?.o) / market[c].per;
     if (p > 0) out[c] = p;
   }));
   return out;
 }
 
-export async function checkPrices(detail, publishedTs) {
-  const market = hlCoins(await hl({ type: 'metaAndAssetCtxs' })), hour = Math.floor(publishedTs / H) * H;
-  const l = checkLevels(detail.levels, await pricesThen(detail.levels, market, hour)), c = checkReasons(detail.coins, market);
+export async function checkPrices(detail, publishedTs, waits = PRICE_WAITS) {
+  const market = hlCoins(await hl({ type: 'metaAndAssetCtxs' }, waits)), hour = Math.floor(publishedTs / H) * H;
+  const l = checkLevels(detail.levels, await pricesThen(detail.levels, market, hour, waits)), c = checkReasons(detail.coins, market);
   const dropped = { ...detail.dropped, ...(l.removed && { levels_too_far: l.removed }), ...(c.removed && { reasons_wrong_price: c.removed }) };
   return { ...detail, levels: l.levels, coins: c.coins, dropped, price_source: 'Hyperliquid, opening price of the hour', price_ts: l.levels.some((x) => x.checked) ? hour : null };
 }
@@ -237,7 +245,7 @@ export async function detailAfterFirst(env, first, opts) {
 }
 
 // Off unless the owner sets FOUFI_DETAIL = "1". With the switch off it reads no table and calls nobody.
-export async function runFoufiDetail(env, { now = Date.now(), maxWait = MAX_WAIT } = {}) {
+export async function runFoufiDetail(env, { now = Date.now(), maxWait = MAX_WAIT, waits = PRICE_WAITS } = {}) {
   if (env.FOUFI_DETAIL !== '1' || !env.GEMINI_API_KEY) return { status: 'off' };
   // The newest video of the last 72 hours (a holiday or a fault must not lose a video) that the first reading finished at least 30 minutes ago.
   const video = await env.DB.prepare(`SELECT f.video_id, f.published_ts, f.url FROM foufi_digest f LEFT JOIN foufi_detail d ON d.video_id = f.video_id
@@ -253,7 +261,7 @@ export async function runFoufiDetail(env, { now = Date.now(), maxWait = MAX_WAIT
   if (!mine) return { status: 'taken' };
   let status = 'ok', detail = null, error = null;
   try {
-    detail = await checkPrices(await readVideo(env, video, maxWait), video.published_ts);
+    detail = await checkPrices(await readVideo(env, video, maxWait), video.published_ts, waits);
   } catch (e) { status = 'error'; detail = null; error = e instanceof Fault ? e.message : 'A fault in our own program'; }
   await env.DB.prepare('UPDATE foufi_detail SET status = ?, detail_json = ?, error_message = ?, updated_ts = ? WHERE video_id = ?')
     .bind(status, detail && JSON.stringify(detail), error, now, video.video_id).run();
