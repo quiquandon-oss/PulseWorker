@@ -3,12 +3,12 @@
 // This one uses the same free Gemini key and model, one hour later, and writes only to its own table foufi_detail.
 // Rules: the AI only reports what Foufi says or shows; the program adds the real price and decides support or
 // resistance. Nothing here is used in a score or a forecast.
-export const DETAIL_VERSION = 'foufi-detail-1';
+export const DETAIL_VERSION = 'foufi-detail-2';
 export const DETAIL_MODEL = 'gemini-3.6-flash';   // the "lite" model gave a wrong Bitcoin price in the test of 26 Dec 2026
 const MIN = 60000, H = 60 * MIN;
 export const MAX_ATTEMPTS = 3;
 
-export const detailPrompt = (publishedTs) => `Watch this French crypto video by the analyst "Foufi", picture and sound. It was published on ${new Date(publishedTs).toISOString().slice(0, 10)}. Write down only what he says or shows. Add no outside knowledge. If he does not say something, use null or an empty list. Write in simple English, except the quotes. Give the time (mm:ss, or h:mm:ss) for each item; if you do not know the time, leave the item out.
+export const detailPrompt = (publishedTs) => `Watch this French crypto video by the analyst "Foufi", picture and sound. It was published on ${new Date(publishedTs).toISOString().slice(0, 10)}. Write down only what he says or shows. Add no outside knowledge. If he does not say something, use null or an empty list. Write in simple English for a person who has never traded, except the quotes: say "the average of the last 50 days" and not "50 MA", "the top of its usual range" and not "upper Bollinger band", "many forced sales below" and not "liquidity to the south". Name a chart tool only in "indicators". Give the time (mm:ss, or h:mm:ss) for each item; if you do not know the time, leave the item out.
 
 Answer with one JSON object with these fields:
 - kind: "morning", "evening", "week" or "month". Decide from the content: a review of a full week or month is "week" or "month".
@@ -16,7 +16,7 @@ Answer with one JSON object with these fields:
 - views: his Bitcoin view for each time frame that he talks about. Keep the time frames apart: he can be negative for days and positive for months. [{"frame":"days|weeks|months","score":-2 to 2,"reason":"...","t":"12:34"}]
 - coins: every other coin that he talks about or shows on its own chart, not a coin that is only visible in a table or a heatmap. The score is his view of that coin, never the ETF flow alone; use null if he gives no view. [{"coin":"ETH","score":-2 to 2 or null,"frame":"days|weeks|months","reason":"...","t":"12:34"}]
 - markets: every traditional market that he talks about (stock indices, single stocks, gold, silver, oil, gas, dollar, currencies, interest rates). [{"name":"Nasdaq","now":"...","expects":"... or null","for_crypto":"up|down|none|null","t":"12:34"}]
-- levels: every price that he names or points at on a chart, for all coins and markets. Read the number exactly as he says it or as the screen shows it, in US dollars; never round, calculate or guess it. kind: "support" (should hold), "resistance" (hard to pass), "target" (where he thinks it can go) or "invalidation" (his idea is wrong there). [{"coin":"BTC","price":0,"kind":"...","frame":"days|weeks|months|null","from":"said|shown|both","t":"12:34"}]
+- levels: every price that he names or points at on a chart, for all coins and markets. Read the number exactly as he says it or as the screen shows it, in US dollars; never round, calculate or guess it. kind: "support" (should hold), "resistance" (hard to pass), "target" (where he himself thinks the price can go) or "invalidation" (his idea is wrong there). Leave out the price of now that he only reads from the screen. Leave out a price that only comes from the options market, such as "max pain": it belongs in drivers. [{"coin":"BTC","price":0,"kind":"...","frame":"days|weeks|months|null","from":"said|shown|both","t":"12:34"}]
 - conditions: each "if this happens, then he expects that". [{"coin":"BTC or MARKET","if":"...","then":"...","wrong_if":"... or null","t":"12:34"}]
 - drivers: what moves the market. type: "macro" (inflation, jobs, interest rates, central banks), "company" (one company or fund), "geopolitics" (war, trade, sanctions, elections, a law, words of a politician), "stocks" (the stock market in general), "crypto" (options, liquidations, ETF flows, large holders, a hack) or "chart" (only a chart pattern). Never put politics under "macro". [{"type":"...","effect":"up|down|mixed","lasts":"hours|days|weeks|months|null","text":"one short sentence","t":"12:34"}]
 - events: coming events that he names. [{"date":"YYYY-MM-DD or null","text":"...","t":"12:34"}]
