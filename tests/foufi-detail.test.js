@@ -151,17 +151,17 @@ describe('the hourly run', () => {
   it('never saves half an answer and says what happened and when', async () => {
     const all = parts(JSON.stringify(answer()));
     const broken = () => { let n = 0; return new Response(new ReadableStream({ pull(c) { if (n++) c.error(new Error('connection lost')); else c.enqueue(new TextEncoder().encode(sse(all.slice(0, 1)))); } })); };
-    for (const [reply, why] of [
+    for (const [reply, why, used = 1] of [
       [stream(sse(all.slice(0, 3))), /cut off \[after 0 s, first part after 0 s\]/],   // complete text, but no "STOP"
       [stream(sse(all.slice(0, 2))), /cut off/], [stream(''), /cut off .*nothing had arrived/],
-      [stream(sse([all[0], { error: { code: 503, message: 'busy' } }])), /^Gemini API 503 \[/],
+      [stream(sse([all[0], { error: { code: 503, message: 'busy' } }])), /^Google is busy: Gemini API 503 \[/, 0],
       [stream(sse([{ promptFeedback: { blockReason: 'SAFETY' } }])), /refused: SAFETY/],
       [stream('data: {"candidates"\n\n'), /broken/], [broken, /^The connection to Gemini failed .*first part/],
       [() => new Response('error code: 524', { status: 524 }), /^Gemini API 524 \[.*nothing had arrived/],
     ]) {
       const s = setup(reply); s.add('v', NOW - 2 * H, NOW - H);
       expect((await runFoufiDetail(s.env, { now: NOW })).status).toBe('error');
-      expect(s.row('v')).toMatchObject({ status: 'error', attempts: 1, detail_json: null });
+      expect(s.row('v')).toMatchObject({ status: 'error', attempts: used, detail_json: null });
       expect(s.row('v').error_message).toMatch(why);
       expect(s.row('v').error_message).not.toContain('dummy');
     }
@@ -175,8 +175,8 @@ describe('the hourly run', () => {
       [() => new Response(leak, { status: 500 }), /^Gemini API 500 \[/],
       [json(400, { code: 400, status: 'INVALID_ARGUMENT', message: leak }), /^Gemini API 400, INVALID_ARGUMENT \[/],
       [json(403, { code: 403, status: leak, message: leak }), /^Gemini API 403 \[/],
-      [json(429, { status: 'RESOURCE_EXHAUSTED', message: leak, details: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', x: leak }] }), /^Gemini API 429, RESOURCE_EXHAUSTED, limit per day \[/],
-      [stream(sse([all[0], { error: { code: 503, status: 'UNAVAILABLE', message: leak } }])), /^Gemini API 503, UNAVAILABLE \[/],
+      [json(429, { status: 'RESOURCE_EXHAUSTED', message: leak, details: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier', x: leak }] }), /^Google is busy: Gemini API 429, RESOURCE_EXHAUSTED, limit per day \[/],
+      [stream(sse([all[0], { error: { code: 503, status: 'UNAVAILABLE', message: leak } }])), /^Google is busy: Gemini API 503, UNAVAILABLE \[/],
       [stream(sse([{ error: { code: leak, status: leak, message: leak } }])), /^Gemini API without a number \[/],
       [stream(sse([{ promptFeedback: { blockReason: leak } }])), /^Gemini refused: unknown reason \[/],
       [stream(sse(parts(JSON.stringify(answer()), { finishReason: leak }))), /^Gemini stopped early: unknown reason \[/],
@@ -197,7 +197,7 @@ describe('the hourly run', () => {
     expect(s.row('v').status).toBe('error');
   });
   it('stops after three failed attempts', async () => {
-    for (const reply of [() => ({ ok: false, status: 429, text: async () => 'limit' }), gemini('not json'), gemini(JSON.stringify(answer()), { finishReason: 'MAX_TOKENS' })]) {
+    for (const reply of [() => ({ ok: false, status: 500, text: async () => 'fault' }), gemini('not json'), gemini(JSON.stringify(answer()), { finishReason: 'MAX_TOKENS' })]) {
       const s = setup(reply); s.add('v', NOW - 2 * H, NOW - H);
       for (let i = 0; i < MAX_ATTEMPTS + 2; i++) await runFoufiDetail(s.env, { now: NOW + i * H });
       expect(s.calls.length).toBe(MAX_ATTEMPTS);
@@ -205,13 +205,50 @@ describe('the hourly run', () => {
     }
   });
   it('asks Gemini once per hour and three times in all when many runs overlap', async () => {
-    const s = setup(() => ({ ok: false, status: 503, text: async () => 'busy' })); s.add('v', NOW - 2 * H, NOW - H);
+    const s = setup(() => ({ ok: false, status: 500, text: async () => 'fault' })); s.add('v', NOW - 2 * H, NOW - H);
     for (let h = 0; h < 5; h++) {
       const r = await Promise.all(Array.from({ length: 6 }, () => runFoufiDetail(s.env, { now: NOW + h * H })));
       expect(r.filter((x) => x.status === 'error').length).toBe(h < MAX_ATTEMPTS ? 1 : 0);
       expect(s.calls.length).toBe(Math.min(h + 1, MAX_ATTEMPTS));
     }
     expect(s.row('v').attempts).toBe(MAX_ATTEMPTS);
+  });
+  it('a busy answer uses no attempt, and all videos wait two hours', async () => {
+    for (const status of [503, 429]) {
+      let busy = true;
+      const s = setup(() => (busy ? { ok: false, status, text: async () => 'busy' } : gemini(JSON.stringify(answer()))())); s.add('v', NOW - 2 * H, NOW - H); s.add('w', NOW - 5 * H, NOW - 4 * H);
+      const seen = [];
+      for (let h = 0; h < 24; h++) seen.push((await Promise.all([0, 1, 2].map(() => runFoufiDetail(s.env, { now: NOW + h * H })))).map((r) => r.status).filter((x) => x === 'error').length);
+      expect([s.calls.length, seen.slice(0, 4), s.row('v').attempts, s.row('w')]).toEqual([12, [1, 0, 1, 0], 0, undefined]);
+      expect(s.row('v').error_message).toMatch(/^Google is busy: /);
+      busy = false;
+      expect((await runFoufiDetail(s.env, { now: NOW + 24 * H, waits: [] })).status).toBe('ok');
+      expect(s.row('v')).toMatchObject({ status: 'ok', attempts: 1, error_message: null });
+    }
+  });
+  it('a busy answer never gives back an attempt of another fault, and it ends after three days', async () => {
+    let status = 500;
+    const s = setup(() => ({ ok: false, status, text: async () => 'x' })); s.add('v', NOW - 2 * H, NOW - H);
+    await runFoufiDetail(s.env, { now: NOW }); await runFoufiDetail(s.env, { now: NOW + H });
+    status = 503; await runFoufiDetail(s.env, { now: NOW + 2 * H });
+    expect(s.row('v').attempts).toBe(2);
+    status = 500; expect((await runFoufiDetail(s.env, { now: NOW + 3 * H })).status).toBe('waiting'); await runFoufiDetail(s.env, { now: NOW + 4 * H });
+    expect(s.row('v').attempts).toBe(3);
+    expect((await runFoufiDetail(s.env, { now: NOW + 5 * H })).status).toBe('nothing_to_do');
+    const old = setup(() => ({ ok: false, status: 503, text: async () => 'x' })); old.add('v', NOW - 71 * H, NOW - 70 * H);
+    await runFoufiDetail(old.env, { now: NOW });
+    expect((await runFoufiDetail(old.env, { now: NOW + 2 * H })).status).toBe('nothing_to_do');
+  });
+  it('busy inside the stream: no attempt before the first text of the answer, one attempt after it', async () => {
+    const part = (p) => ({ candidates: [{ content: { parts: [p] } }] }), thought = part({ text: 'I look at the video.', thought: true }), text = part({ text: '{' });
+    for (const code of [503, 429]) for (const [before, used] of [[[], 0], [[thought], 0], [[thought, thought], 0], [[text], 1], [[thought, text], 1]]) {
+      const s = setup(stream(sse([...before, { error: { code, status: 'UNAVAILABLE' } }]))); s.add('v', NOW - 2 * H, NOW - H);
+      await runFoufiDetail(s.env, { now: NOW });
+      const row = s.row('v');
+      expect([row.status, row.attempts, row.error_message.startsWith('Google is busy: Gemini API ' + code)]).toEqual(['error', used, !used]);
+      expect(row.error_message.includes('nothing had arrived')).toBe(!before.length);
+      expect((await runFoufiDetail(s.env, { now: NOW + H })).status).toBe(used ? 'error' : 'waiting');
+    }
   });
   it('a good answer is never read again by an overlapping run', async () => {
     const s = setup(gemini(JSON.stringify(answer()))); s.add('v', NOW - 2 * H, NOW - H);
