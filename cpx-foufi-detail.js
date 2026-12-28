@@ -7,7 +7,7 @@ export const DETAIL_VERSION = 'foufi-detail-2';
 export const DETAIL_MODEL = 'gemini-3.6-flash';   // the "lite" model gave a wrong Bitcoin price in the test of 26 Dec 2026
 const MIN = 60000, H = 60 * MIN;
 export const MAX_ATTEMPTS = 3;
-// A "busy" answer of Google (503 or 429, before anything arrived) uses none of the three attempts (owner decision 248).
+// A "busy" answer of Google (503 or 429, before any text of the answer arrived) uses none of the three attempts (owner decision 248).
 // After it, all videos wait: with the hourly run this is one question every two hours, so 12 a day at most.
 const BUSY = 'Google is busy: ', BUSY_WAIT = 110 * MIN;
 
@@ -221,8 +221,8 @@ async function readVideo(env, video, maxWait) {
       throw googleFault(res.status, error, body);
     }
     await readStream(res.body, (part) => {
-      first ??= Date.now();
       if (part?.error) throw googleFault(part.error.code, part.error, JSON.stringify(part.error));
+      first ??= Date.now();
       if (part?.promptFeedback?.blockReason) throw new Fault('Gemini refused: ' + (known(part.promptFeedback.blockReason, STOPS) || 'unknown reason'));
       const c = part?.candidates?.[0];
       answer += (c?.content?.parts || []).filter((p) => !p.thought && typeof p.text === 'string').map((p) => p.text).join('');
@@ -233,7 +233,7 @@ async function readVideo(env, video, maxWait) {
   } catch (e) {
     const s = (t) => Math.round((t - start) / 1000) + ' s';
     const why = e instanceof Fault ? e.message : e?.name === 'TimeoutError' ? 'No full answer in time' : 'The connection to Gemini failed';
-    const busy = !first && e?.busy === true;
+    const busy = answer === '' && e?.busy === true;   // thoughts are not an answer
     const fault = new Fault(`${busy ? BUSY : ''}${why} [after ${s(Date.now())}, ${first ? 'first part after ' + s(first) : 'nothing had arrived'}]`);
     fault.busy = busy;
     throw fault;
