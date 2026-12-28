@@ -7,6 +7,9 @@ export const DETAIL_VERSION = 'foufi-detail-2';
 export const DETAIL_MODEL = 'gemini-3.6-flash';   // the "lite" model gave a wrong Bitcoin price in the test of 26 Dec 2026
 const MIN = 60000, H = 60 * MIN;
 export const MAX_ATTEMPTS = 3;
+// A "busy" answer of Google (503 or 429, before anything arrived) uses none of the three attempts (owner decision 248).
+// After it, all videos wait: with the hourly run this is one question every two hours, so 12 a day at most.
+const BUSY = 'Google is busy: ', BUSY_WAIT = 110 * MIN;
 
 export const detailPrompt = (publishedTs) => `Watch this French crypto video by the analyst "Foufi", picture and sound. It was published on ${new Date(publishedTs).toISOString().slice(0, 10)}. Write down only what he says or shows. Add no outside knowledge. If he does not say something, use null or an empty list. Write in simple English for a person who has never traded, except the quotes: say "the average of the last 50 days" and not "50 MA", "the top of its usual range" and not "upper Bollinger band", "many forced sales below" and not "liquidity to the south". Name a chart tool only in "indicators". Give the time (mm:ss, or h:mm:ss) for each item; if you do not know the time, leave the item out.
 
@@ -171,7 +174,9 @@ const STOPS = ['MAX_TOKENS', 'SAFETY', 'RECITATION', 'LANGUAGE', 'BLOCKLIST', 'P
 function googleFault(status, error, body = '') {
   const http = Number.isInteger(status) && status >= 100 && status <= 599 ? status : 'without a number';
   const limit = /PerDay/.test(body) ? 'limit per day' : /PerMinute/.test(body) ? 'limit per minute' : null;
-  return new Fault(['Gemini API ' + http, known(error?.status, GOOGLE_CODES), limit].filter(Boolean).join(', '));
+  const fault = new Fault(['Gemini API ' + http, known(error?.status, GOOGLE_CODES), limit].filter(Boolean).join(', '));
+  fault.busy = status === 503 || status === 429;
+  return fault;
 }
 
 // Calls onPart for each part of the stream, wherever the network cuts it.
@@ -228,7 +233,10 @@ async function readVideo(env, video, maxWait) {
   } catch (e) {
     const s = (t) => Math.round((t - start) / 1000) + ' s';
     const why = e instanceof Fault ? e.message : e?.name === 'TimeoutError' ? 'No full answer in time' : 'The connection to Gemini failed';
-    throw new Fault(`${why} [after ${s(Date.now())}, ${first ? 'first part after ' + s(first) : 'nothing had arrived'}]`);
+    const busy = !first && e?.busy === true;
+    const fault = new Fault(`${busy ? BUSY : ''}${why} [after ${s(Date.now())}, ${first ? 'first part after ' + s(first) : 'nothing had arrived'}]`);
+    fault.busy = busy;
+    throw fault;
   }
   let raw;
   try { raw = JSON.parse(answer); } catch { throw new Fault('The answer is not valid JSON'); }
@@ -247,6 +255,7 @@ export async function detailAfterFirst(env, first, opts) {
 // Off unless the owner sets FOUFI_DETAIL = "1". With the switch off it reads no table and calls nobody.
 export async function runFoufiDetail(env, { now = Date.now(), maxWait = MAX_WAIT, waits = PRICE_WAITS } = {}) {
   if (env.FOUFI_DETAIL !== '1' || !env.GEMINI_API_KEY) return { status: 'off' };
+  if (await env.DB.prepare("SELECT 1 AS busy FROM foufi_detail WHERE status = 'error' AND error_message LIKE ? AND updated_ts > ? LIMIT 1").bind(BUSY + '%', now - BUSY_WAIT).first()) return { status: 'waiting' };
   // The newest video of the last 72 hours (a holiday or a fault must not lose a video) that the first reading finished at least 30 minutes ago.
   const video = await env.DB.prepare(`SELECT f.video_id, f.published_ts, f.url FROM foufi_digest f LEFT JOIN foufi_detail d ON d.video_id = f.video_id
     WHERE f.published_ts > ? AND f.fetched_ts < ? AND (d.video_id IS NULL OR (d.status <> 'ok' AND d.attempts < ?)) ORDER BY f.published_ts DESC LIMIT 1`)
@@ -259,11 +268,11 @@ export async function runFoufiDetail(env, { now = Date.now(), maxWait = MAX_WAIT
     WHERE status <> 'ok' AND attempts < ? AND updated_ts < ? RETURNING attempts`)
     .bind(video.video_id, DETAIL_MODEL, now, MAX_ATTEMPTS, now - 30 * MIN).first();
   if (!mine) return { status: 'taken' };
-  let status = 'ok', detail = null, error = null;
+  let status = 'ok', detail = null, error = null, busy = false;
   try {
     detail = await checkPrices(await readVideo(env, video, maxWait), video.published_ts, waits);
-  } catch (e) { status = 'error'; detail = null; error = e instanceof Fault ? e.message : 'A fault in our own program'; }
-  await env.DB.prepare('UPDATE foufi_detail SET status = ?, detail_json = ?, error_message = ?, updated_ts = ? WHERE video_id = ?')
-    .bind(status, detail && JSON.stringify(detail), error, now, video.video_id).run();
+  } catch (e) { status = 'error'; detail = null; error = e instanceof Fault ? e.message : 'A fault in our own program'; busy = e?.busy === true; }
+  await env.DB.prepare('UPDATE foufi_detail SET status = ?, detail_json = ?, error_message = ?, updated_ts = ?, attempts = attempts - ? WHERE video_id = ?')
+    .bind(status, detail && JSON.stringify(detail), error, now, busy ? 1 : 0, video.video_id).run();
   return { status, video_id: video.video_id, error };
 }
