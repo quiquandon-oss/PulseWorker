@@ -1,7 +1,7 @@
 // How good are Hugo's Bitcoin calls? Shadow measurement only: nothing here enters a score, a forecast or the CryptoPredict X feed.
 // A call is one stored video with a Bitcoin view above or below 0. It is graded on direction after fixed times, whatever
 // horizon he states. It starts when the Worker had read the video, never at publication, so no price is used that was
-// already known. Price targets are not graded.
+// already known. A video read after a newer one is not a call: he had already replaced it. Price targets are not graded.
 const H = 3600000, DAY = 24 * H;
 export const HORIZONS = [1, 7, 30, 90];   // days
 // Hyperliquid keeps only the newest 5,000 candles of each size. Candles of 4 hours reach 833 days: the calls of two years and
@@ -44,7 +44,7 @@ export async function hugoScore(env, { now = Date.now(), fetchImpl = fetch } = {
   const { results } = await env.DB.prepare(
     "SELECT video_id, published_ts, fetched_ts, summary_json FROM hugo_digest WHERE transcript_status = 'ok' AND published_ts >= ? ORDER BY fetched_ts")
     .bind(now - CALL_AGE).all();
-  const calls = results.flatMap((r) => {
+  const calls = results.filter((r) => !results.some((o) => o.published_ts > r.published_ts && o.fetched_ts <= r.fetched_ts)).flatMap((r) => {
     let score = null;
     try { score = JSON.parse(r.summary_json)?.coins?.BTC?.score; } catch { /* one broken row never stops the others */ }
     return Number.isInteger(score) && score !== 0 && Math.abs(score) <= 2

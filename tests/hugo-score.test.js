@@ -33,6 +33,14 @@ describe('grading of the calls', () => {
     const r = await hugoScore(env, { now, fetchImpl });
     expect(r.horizons[90].all).toMatchObject({ calls: 1, hugo: 1 });
   });
+  it('skips a video that a newer one had already replaced when it was read', async () => {
+    const row = (published, fetched, score) => ({ video_id: 'v' + published, published_ts: T0 - published * DAY, fetched_ts: T0 - fetched * DAY, summary_json: JSON.stringify({ coins: { BTC: { score } } }) });
+    const calls = async (rows) => (await hugoScore({ DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: rows }) }) }) } },
+      { now: T0, fetchImpl: async () => new Response('[]') })).calls.length;
+    expect(await calls([row(3, 3, 1), row(6, 2, -1)])).toBe(1);   // the older video was read after a newer one
+    expect(await calls([row(3, 3, 0), row(6, 2, -1)])).toBe(0);   // also when the newer one has no direction
+    expect(await calls([row(6, 6, -1), row(3, 3, 1)])).toBe(2);   // each was the newest when it was read
+  });
   it('starts when the video was read, and leaves out neutral and broken rows', async () => {
     const row = (id, score, fetched) => ({ video_id: id, published_ts: T0, fetched_ts: fetched, summary_json: score === null ? '{broken' : JSON.stringify({ coins: { BTC: { score } } }) });
     const env = { DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [row('n', 0, T0), row('x', null, T0), row('u', 2, T0 + 2 * DAY)] }) }) }) } };
