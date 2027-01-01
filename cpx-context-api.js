@@ -34,6 +34,7 @@ const V1_CATALOG = [
   ["sp500","FRED","macro_market","raw","raw_api_allowed","daily","date-only"],
   ["ninemag","Yahoo Finance","equities","raw","raw_api_allowed","provider cadence","provider timestamp"],
   ["foufi","YouTube","video_information","raw","raw_api_allowed","per publication","published_at"],
+  ["hugo","YouTube","video_information","raw","raw_api_allowed","per publication","published_at"],
   ["etfflows","CryptoETF.today","etf","raw","private_only","T+1","provider date"],
   ["hypefunding","Hyperliquid","derivatives","raw","raw_api_allowed","hourly","provider observation time"],
   ["gold","Hyperliquid","macro_market","raw","raw_api_allowed","hourly","provider observation time"],

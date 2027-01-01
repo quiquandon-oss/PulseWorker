@@ -148,6 +148,15 @@ describe('route', () => {
   const token = 't'.repeat(40);
   const call = (path, worker = 'pulseworker-v1', auth = token) => handleCryptoPredictContextApi(new Request('https://w.test' + path, { headers: { Authorization: 'Bearer ' + auth } }),
     { ...db(), CPX_READ_TOKEN_V1: token, CPX_READ_TOKEN_V2: token, CPX_RATE_LIMITER: { limit: async () => ({ success: true }) } }, worker, NOW);
+  it('Hugo is served like Foufi and stays ok between videos a few days apart', async () => {
+    const e = db();
+    e.d.exec(readFileSync(new URL('../db/migrations/0005_hugo_digest.sql', import.meta.url), 'utf8'));
+    e.d.prepare('INSERT INTO hugo_digest VALUES (?,?,?,?,?,?,?,?,?)').run('h', NOW - 100 * H, 'T', 'u', 'ok', JSON.stringify({ market_summary: 'M', coins: { BTC: { score: -1 } } }), 'bearish', NOW - 99 * H, null);
+    const s = (await latestRaw(e, NOW)).find((x) => x.id === 'hugo');
+    expect(s).toMatchObject({ status: 'ok', values: { opinion: 'bearish', summary: 'M', video_type: null, coin_scores: { BTC: -1 } } });
+    const [r] = (await rawHistory(e, 'hugo', NOW - 200 * H, NOW, { now: NOW })).rows;
+    expect(r.t).toBe(NOW - 99 * H);
+  });
   it('needs the token, serves all sources, refuses bad input', async () => {
     expect((await call('/v1/context/raw', 'pulseworker-v1', 'bad')).status).toBe(401);
     const r = await (await call('/v1/context/raw')).json();

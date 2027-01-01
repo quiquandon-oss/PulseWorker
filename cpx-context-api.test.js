@@ -143,7 +143,7 @@ describe("CryptoPredict X context API", () => {
     expect(__test.V1_CATALOG.find(x => x.source_id === "v1_composite").policy).toBe("derived_excluded");
     expect(__test.V1_CATALOG.find(x => x.source_id === "global").policy).toBe("raw_api_allowed");
     expect(__test.V1_CATALOG.find(x => x.source_id === "global").licence_class).toBe("personal_use_only_attribution_required");
-    const expectedSources = ["fng","funding","longshort","hypefunding","oil","usd","gold","global","onchain","cryptonews","macrogeo","geopolitics","regulatory","hloi","riskregime","foufi","yield10y","nasdaq","sp500","sosovalue","etfflows","ninemag","strc"];
+    const expectedSources = ["fng","funding","longshort","hypefunding","oil","usd","gold","global","onchain","cryptonews","macrogeo","geopolitics","regulatory","hloi","riskregime","foufi","hugo","yield10y","nasdaq","sp500","sosovalue","etfflows","ninemag","strc"];
     expect(expectedSources.every(id => __test.V1_CATALOG.some(x => x.source_id === id))).toBe(true);
     expect(["coingecko_markets","coingecko_market_chart"].every(id => __test.V1_CATALOG.some(x => x.source_id === id))).toBe(true);
   });

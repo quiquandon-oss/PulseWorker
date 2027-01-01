@@ -49,13 +49,14 @@ token that GitHub signs for that run. No key is stored for it. V1 accepts it onl
   - `usdc_supply`: DeFiLlama, one value a day, usable 2 hours after the day ends.
   - `econ_calendar`: number of announcements in the next 24 hours. Inflation (FRED release 10), jobs (release 50), and
     the Fed decisions (list `FED_MEETINGS`; add the 2028 dates before it ends).
-- **Foufi** gives the title, the AI summary and the up/down opinion, by owner decision.
+- **Foufi** and **Hugo** (`hugo`, long videos of @hugobossai) give the title, the AI summary and the up/down opinion, by
+  owner decision. Hugo is `stale` after 5 days without a new video.
 - **Never served:** V1/V2 scores, composites, risk regime, forecasts.
 
 `history` rows are `{ t, observed_at, values }`. `t` is the first time the value was usable. Use only rows with `t` at or
 before the forecast time. Long ranges come in windows: call again with `from = next` until `next` is null. A row can repeat at a window edge. Hourly snapshots are served every 6 hours.
 Rules for `t`: a FRED value on the next weekday at 23:00 UTC; a US stock close at 22:00 UTC; an hourly candle when it
-closes; Foufi and press items when the Worker processed them.
+closes; Foufi, Hugo and press items when the Worker processed them.
 
 ETF flows are not in this route. CryptoPredict X already collects them itself.
 

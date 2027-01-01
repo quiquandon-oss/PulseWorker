@@ -1,7 +1,7 @@
 // CryptoPredict X raw sources (owner decision, 24 Dec 2026).
 // Every V1 and V2 source, as the provider gave it, taken BEFORE V1 or V2 turns it into a score.
-// No V1/V2 score, composite, risk regime or forecast leaves through this module. The Foufi digest (AI summary and
-// up/down opinion) is included because the owner asked for it by name.
+// No V1/V2 score, composite, risk regime or forecast leaves through this module. The Foufi and Hugo digests (AI
+// summary and up/down opinion) are included because the owner asked for them by name.
 //
 // Two reads:
 //   latestRaw(env)                -> every source once: status ok | stale, its times and its last raw values
@@ -57,6 +57,8 @@ export const RAW_SOURCES = {
   econ_calendar: S('FRED + Federal Reserve', 'Macro', 'snap', 24 * H, { hist: 'calendar', readAge: FRED_READ_AGE, extra: true }),
   fng: S('Alternative.me', 'Sentiment', 'snap', 36 * H, { hist: 'fng' }),
   foufi: S('YouTube', 'Sentiment', 'foufi', 48 * H),
+  // Hugo's long videos can be several days apart.
+  hugo: S('YouTube', 'Sentiment', 'hugo', 5 * DAY),
   cryptonews: S('CoinTelegraph', 'News', 'snap', 3 * H),
   macrogeo: S('Investing.com', 'News', 'snap', 3 * H),
   geopolitics: S('BBC', 'News', 'snap', 3 * H),
@@ -155,7 +157,7 @@ const seriesByTime = (rows) => {
   for (const r of rows) { const e = by.get(r.t) || { t: r.t, first: 0, v: {} }; e.v[r.k] = num(r.v); e.first = Math.max(e.first, r.seen ?? r.t); by.set(r.t, e); }
   return [...by.values()].sort((a, b) => a.t - b.t);
 };
-// Foufi: V1 keeps one row per video. The digest is usable once it is processed, never at publication time.
+// Foufi and Hugo: one row per video. The digest is usable once it is processed, never at publication time.
 const foufiRow = (r) => {
   const d = r.transcript_status === 'ok' ? parse(r.summary_json) : null;
   const lean = (k) => d?.[k]?.lean ?? null;
@@ -165,6 +167,11 @@ const foufiRow = (r) => {
     coin_scores: Object.fromEntries(Object.entries(d?.coins || {}).map(([c, x]) => [c, num(x?.score)]).filter(([, v]) => v !== null)) } };
 };
 const FOUFI_COLS = 'published_ts, fetched_ts, title, url, video_type, overall_lean, transcript_status, summary_json';
+// hugo_digest has no video_type.
+const VIDEO = {
+  foufi: { table: 'foufi_digest', cols: FOUFI_COLS },
+  hugo: { table: 'hugo_digest', cols: FOUFI_COLS.replace('video_type', 'NULL AS video_type') },
+};
 
 async function latestOf(env, id, src, now, shared) {
   if (src.store === 'snap') { const r = shared.snap.get(id); return r && { observed_at: r.observed_at, checked_at: r.fetched_at, values: parse(r.values_json) }; }
@@ -179,8 +186,9 @@ async function latestOf(env, id, src, now, shared) {
     const last = seriesByTime(src.only ? rows.filter((r) => r.k === src.only) : rows).at(-1);
     return last && { observed_at: last.t, checked_at: last.first, values: last.v };
   }
-  if (src.store === 'foufi') {
-    const [r] = await query(env, `SELECT ${FOUFI_COLS} FROM foufi_digest ORDER BY published_ts DESC LIMIT 1`);
+  if (VIDEO[src.store]) {
+    const { table, cols } = VIDEO[src.store];
+    const [r] = await query(env, `SELECT ${cols} FROM ${table} ORDER BY published_ts DESC LIMIT 1`);
     if (!r) return null; const f = foufiRow(r); return { observed_at: f.observed_at, checked_at: f.t, values: f.values };
   }
   if (src.store === 'cmc') {
@@ -345,7 +353,7 @@ async function storedHistory(env, id, src, from, to) {
     .map((r) => ({ t: Math.max(r.t + H, r.first), observed_at: r.t, values: r.v }));
   if (src.store === 'cmc') return (await query(env, "SELECT fetched_ts, observed_ts, payload_json FROM cmc_snapshots WHERE dataset = 'global_latest' AND fetched_ts BETWEEN ? AND ? ORDER BY fetched_ts LIMIT ?", from, to, MAX_ROWS))
     .map((r) => ({ t: r.fetched_ts, observed_at: r.observed_ts ?? r.fetched_ts, values: parse(r.payload_json) }));
-  if (src.store === 'foufi') return (await query(env, `SELECT ${FOUFI_COLS} FROM foufi_digest WHERE published_ts BETWEEN ? AND ? ORDER BY published_ts LIMIT ?`, from, to, MAX_ROWS)).map(foufiRow);
+  if (VIDEO[src.store]) return (await query(env, `SELECT ${VIDEO[src.store].cols} FROM ${VIDEO[src.store].table} WHERE published_ts BETWEEN ? AND ? ORDER BY published_ts LIMIT ?`, from, to, MAX_ROWS)).map(foufiRow);
   if (src.store === 'evidence') return (await query(env, 'SELECT title, summary, published_ts, retrieved_ts FROM sv2_evidence WHERE source_id = ? AND retrieved_ts BETWEEN ? AND ? ORDER BY retrieved_ts LIMIT ?', id, from, to, MAX_ROWS))
     .map((r) => ({ t: r.retrieved_ts, observed_at: r.published_ts ?? r.retrieved_ts, values: { titles: [r.title], summary: r.summary ?? null } }));
   return [];
