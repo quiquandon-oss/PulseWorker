@@ -1,5 +1,6 @@
 import { handleCryptoPredictContextApi } from './cpx-context-api.js';
 import { detailAfterFirst } from './cpx-foufi-detail.js';
+import { checkHugoDigest, recentHugo } from './cpx-hugo.js';
 import { PRIVATE_ROUTES, passkeyGate } from './cpx-passkey.js';
 import { CAPTURE, FRED_HEADERS, collectExtra, fredReadDue, lastFredReads, rawTap, storeRaw } from './cpx-raw.js';
 // worker.js — Cloudflare Worker backend for CryptoPulse, exclusively.
@@ -2236,6 +2237,8 @@ export default {
       ctx.waitUntil(firstReading);
       // Second, detailed reading for CryptoPredict X: inert unless the owner sets FOUFI_DETAIL = "1" (cpx-foufi-detail.js).
       ctx.waitUntil(detailAfterFirst(env, firstReading).catch(e => console.error('Foufi detail failed:', e.message)));
+      // Hugo digest (cpx-hugo.js): display only, never used in a score. Never throws.
+      ctx.waitUntil(checkHugoDigest(env, normalizeFoufiEvidence).then(r => { if (!r.ok) console.error('Hugo digest failed:', r.error); }));
       ctx.waitUntil(snapshotHyperliquidOi(env).catch(e => console.error('Hyperliquid OI snapshot failed:', e.message)));
       ctx.waitUntil(computeRiskRegimeReading(env).catch(e => console.error('Risk Regime Shock reading failed:', e.message)));
       ctx.waitUntil(snapshotResearchSources(env).catch(e => console.error('Research source snapshots failed:', e.message)));
@@ -3581,6 +3584,15 @@ Only ever use the words bullish, bearish, or neutral as values. Neutral is a rea
       try {
         const { results } = await env.DB.prepare('SELECT * FROM foufi_digest ORDER BY published_ts DESC LIMIT 2').all();
         return new Response(JSON.stringify({ latest: results.map(formatDigestRow) }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+      } catch (err) {
+        return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: corsHeaders });
+      }
+    }
+
+    // ---- GET /hugo-recent?days=90 — read-only, never calls Gemini. ----
+    if (url.pathname === '/hugo-recent' && request.method === 'GET') {
+      try {
+        return new Response(JSON.stringify(await recentHugo(env, url.searchParams.get('days'))), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
       } catch (err) {
         return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: corsHeaders });
       }
