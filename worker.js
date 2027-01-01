@@ -367,29 +367,23 @@ async function fetchLatestFoufiVideo() {
 // every day has exactly one ~06:00 UTC video (overnight/macro-flavored) and
 // one ~17:30-19:30 UTC video (technical/TradFi-flavored) — clean AM/PM
 // split on UTC noon. Sunday PM is confirmed as the weekly-close special
-// ("Alerte Clôture Hebdo... MM200W", Aug 2). The monthly video is NOT
-// Sunday-anchored — it's month-boundary anchored: the July wrap posted Aug 1
-// (a Saturday) PM ("BITCOIN FINI JUILLET"), i.e. day 1 of the new month, not
-// the last Sunday of July. Flags day<=2 or day>=(daysInMonth-1) PM as a
-// monthly_close candidate — untested against an actual case where this
-// heuristic's boundary matters (e.g. month-end falling near a Sunday), so
-// revisit once the 3-month backfill gives more real examples.
-function classifyFoufiVideo(publishedIso) {
+// ("Alerte Clôture Hebdo... MM200W", Aug 2). The monthly video has no fixed
+// day: "BITCOIN FINI JUILLET" came on Aug 1, "CLÔTURE NOVEMBRE" on Nov 30,
+// "CLÔTURE MONTHLY" on Dec 31. The day alone tagged ordinary videos of day 1-2
+// and missed the real ones, so an evening video is monthly_close only when it
+// is near the month boundary AND its title says so. It wins over weekly_close.
+const FOUFI_MONTH_TITLE = /(CL[ÔO]TURE|\bFINIT?)\s+(MENSUELLE|MONTHLY|(DE\s+|D['’])?(JANVIER|F[ÉE]VRIER|MARS|AVRIL|MAI|JUIN|JUILLET|AO[ÛU]T|SEPTEMBRE|OCTOBRE|NOVEMBRE|D[ÉE]CEMBRE)(?![\p{L}]))/iu;
+function classifyFoufiVideo(publishedIso, title) {
   if (!publishedIso) return { videoType: null, specialEdition: null };
   const d = new Date(publishedIso);
   const hourUtc = d.getUTCHours();
   const videoType = hourUtc < 12 ? 'morning' : 'evening';
   const dow = d.getUTCDay(); // 0 = Sunday
   const dom = d.getUTCDate();
+  const nearBoundary = dom >= 28 || dom <= 2;
   let specialEdition = null;
-  if (videoType === 'evening' && dow === 0) specialEdition = 'weekly_close';
-  // NARROWED after a real false-positive: originally also flagged
-  // dom>=daysInMonth-1 (tail of the outgoing month), on the guess that the
-  // monthly video might sometimes land there instead. Live data disproved
-  // it immediately — Jul 30 and Jul 31 (ordinary PM videos, no monthly
-  // content) both got wrongly tagged, while only Aug 1 (the real "BITCOIN
-  // FINI JUILLET" wrap) was genuine. Narrowed to only the confirmed case.
-  else if (videoType === 'evening' && dom <= 2) specialEdition = 'monthly_close';
+  if (videoType === 'evening' && nearBoundary && FOUFI_MONTH_TITLE.test((title || '').normalize('NFC'))) specialEdition = 'monthly_close';
+  else if (videoType === 'evening' && dow === 0) specialEdition = 'weekly_close';
   return { videoType, specialEdition };
 }
 
@@ -470,7 +464,7 @@ async function checkFoufiDigest(env, { force = false, videoOverride = null, vide
       if (existing && existing.transcript_status !== 'error') return { ok: true, skipped: true, reason: 'already processed', video };
     }
 
-    const { videoType, specialEdition } = classifyFoufiVideo(video.published);
+    const { videoType, specialEdition } = classifyFoufiVideo(video.published, video.title);
 
     let summaryJson = null, geminiError = null, rawText = null;
     try {
