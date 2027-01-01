@@ -4,13 +4,15 @@
 // already known. Price targets are not graded.
 const H = 3600000, DAY = 24 * H;
 export const HORIZONS = [1, 7, 30, 90];   // days
-const MAX_AGE = 200 * DAY;                // one request of Hyperliquid gives at most 5,000 hourly candles (208 days)
-const MAX_GAP = 3 * H;
+// Hyperliquid keeps only the newest 5,000 candles of each size. Candles of 4 hours reach 833 days: the calls of two years and
+// the 90 days before the oldest one, which the momentum baseline needs, so that no old call drops out of a result.
+const CALL_AGE = 730 * DAY, PRICE_AGE = CALL_AGE + 90 * DAY;
+const STEP = 4 * H;
 
-// Close of the first finished hourly candle that ends at or after t. null if that is not there (yet).
+// Close of the first finished candle that ends at or after t. null if that is not there (yet).
 export function priceAt(candles, t, now) {
   const c = candles.find((x) => x.T >= t);
-  return c && c.T <= now && c.T - t <= MAX_GAP ? Number(c.c) : null;
+  return c && c.T <= now && c.T - t <= STEP ? Number(c.c) : null;
 }
 
 const tally = (rows) => ({ calls: rows.length, hugo: rows.filter((r) => r.hugo).length,
@@ -41,7 +43,7 @@ export function grade(calls, candles, now) {
 export async function hugoScore(env, { now = Date.now(), fetchImpl = fetch } = {}) {
   const { results } = await env.DB.prepare(
     "SELECT video_id, published_ts, fetched_ts, summary_json FROM hugo_digest WHERE transcript_status = 'ok' AND published_ts >= ? ORDER BY fetched_ts")
-    .bind(now - MAX_AGE).all();
+    .bind(now - CALL_AGE).all();
   const calls = results.flatMap((r) => {
     let score = null;
     try { score = JSON.parse(r.summary_json)?.coins?.BTC?.score; } catch { /* one broken row never stops the others */ }
@@ -50,7 +52,7 @@ export async function hugoScore(env, { now = Date.now(), fetchImpl = fetch } = {
   });
   if (!calls.length) return { computedAt: now, ...grade([], [], now) };
   const res = await fetchImpl('https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ type: 'candleSnapshot', req: { coin: 'BTC', interval: '1h', startTime: Math.max(calls[0].start - 90 * DAY, now - MAX_AGE), endTime: now } }) });
+    body: JSON.stringify({ type: 'candleSnapshot', req: { coin: 'BTC', interval: '4h', startTime: Math.max(calls[0].start - 90 * DAY, now - PRICE_AGE), endTime: now } }) });
   if (!res.ok) throw new Error('price history ' + res.status);
   const candles = await res.json();
   if (!Array.isArray(candles)) throw new Error('price history not usable');
