@@ -1,0 +1,31 @@
+import { describe, it, expect } from 'vitest';
+import { grade, hugoScore, priceAt } from '../cpx-hugo-score.js';
+
+const H = 3600000, DAY = 24 * H, T0 = Date.UTC(2027, 0, 10);
+// Hourly candles: price 100 until T0, then up 1 per day.
+const candles = Array.from({ length: 24 * 30 }, (_, i) => { const t = T0 - 10 * DAY + i * H; return { t, T: t + H - 1, c: String(100 + Math.max(0, t - T0) / DAY) }; });
+const call = (id, start, direction) => ({ videoId: id, start, direction });
+
+describe('grading of the calls', () => {
+  it('takes only finished candles close to the time', () => {
+    expect(priceAt(candles, T0, T0 + H)).toBeCloseTo(100, 1);
+    expect(priceAt(candles, T0, T0)).toBe(null);                       // not finished
+    expect(priceAt(candles, T0 - 20 * DAY, T0)).toBe(null);            // hole before the first candle
+  });
+  it('counts right calls against both baselines, and overlapping windows once', () => {
+    const now = T0 + 5 * DAY;
+    const { horizons, calls } = grade([call('a', T0 + DAY, 1), call('b', T0 + DAY + H, -1), call('c', T0 + 3 * DAY, 1)], candles, now);
+    expect(horizons[1].all).toEqual({ calls: 3, hugo: 2, alwaysUp: 3, momentum: 3 });
+    expect(horizons[1].independent).toEqual({ calls: 2, hugo: 2, alwaysUp: 2, momentum: 2 });
+    expect(horizons[7].all.calls).toBe(0);                             // 7 days have not passed
+    expect(calls[1].results[1].right).toBe(false);
+  });
+  it('starts when the video was read, and leaves out neutral and broken rows', async () => {
+    const row = (id, score, fetched) => ({ video_id: id, published_ts: T0, fetched_ts: fetched, summary_json: score === null ? '{broken' : JSON.stringify({ coins: { BTC: { score } } }) });
+    const env = { DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [row('n', 0, T0), row('x', null, T0), row('u', 2, T0 + 2 * DAY)] }) }) }) } };
+    const r = await hugoScore(env, { now: T0 + 5 * DAY, fetchImpl: async () => new Response(JSON.stringify(candles)) });
+    expect(r.calls).toHaveLength(1);
+    expect(r.calls[0]).toMatchObject({ videoId: 'u', start: T0 + 2 * DAY, direction: 1 });
+    expect(r.horizons[1].all.calls).toBe(1);
+  });
+});

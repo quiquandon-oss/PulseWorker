@@ -1,6 +1,7 @@
 import { handleCryptoPredictContextApi } from './cpx-context-api.js';
 import { detailAfterFirst } from './cpx-foufi-detail.js';
 import { checkHugoDigest, recentHugo } from './cpx-hugo.js';
+import { hugoScore } from './cpx-hugo-score.js';
 import { PRIVATE_ROUTES, passkeyGate } from './cpx-passkey.js';
 import { CAPTURE, FRED_HEADERS, collectExtra, fredReadDue, lastFredReads, rawTap, storeRaw } from './cpx-raw.js';
 // worker.js — Cloudflare Worker backend for CryptoPulse, exclusively.
@@ -3593,6 +3594,15 @@ Only ever use the words bullish, bearish, or neutral as values. Neutral is a rea
     if (url.pathname === '/hugo-recent' && request.method === 'GET') {
       try {
         return new Response(JSON.stringify(await recentHugo(env, url.searchParams.get('days'))), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+      } catch (err) {
+        return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: corsHeaders });
+      }
+    }
+
+    // ---- GET /hugo-score — shadow grading of Hugo's Bitcoin calls (cpx-hugo-score.js). Read-only. ----
+    if (url.pathname === '/hugo-score' && request.method === 'GET') {
+      try {
+        return new Response(JSON.stringify(await hugoScore(env)), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
       } catch (err) {
         return new Response(JSON.stringify({ error: err.message }), { status: 500, headers: corsHeaders });
       }

@@ -6,16 +6,29 @@ const MODEL = 'gemini-3.6-flash';
 const decode = (s) => s.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
   .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n))).replace(/&amp;/g, '&');
 
-// The newest long video in the channel feed (newest first). Shorts are skipped: the feed links them as /shorts/.
-export function latestLongVideo(xml) {
-  for (const [entry] of xml.matchAll(/<entry>[\s\S]*?<\/entry>/g)) {
+// The long videos in the channel feed, newest first. Shorts are skipped: the feed links them as /shorts/.
+export function longVideos(xml) {
+  return [...xml.matchAll(/<entry>[\s\S]*?<\/entry>/g)].flatMap(([entry]) => {
     const videoId = entry.match(/<yt:videoId>(.*?)<\/yt:videoId>/)?.[1];
     const title = entry.match(/<title>([\s\S]*?)<\/title>/)?.[1];
-    if (!videoId || !title || /href="https:\/\/www\.youtube\.com\/shorts\//.test(entry)) continue;
+    if (!videoId || !title || /href="https:\/\/www\.youtube\.com\/shorts\//.test(entry)) return [];
     const published = Date.parse(entry.match(/<published>(.*?)<\/published>/)?.[1] ?? '');
-    return { videoId, title: decode(title.trim()), publishedTs: Number.isNaN(published) ? null : published, url: `https://www.youtube.com/watch?v=${videoId}` };
+    return [{ videoId, title: decode(title.trim()), publishedTs: Number.isNaN(published) ? null : published, url: `https://www.youtube.com/watch?v=${videoId}` }];
+  });
+}
+
+// One video per run, so that none is lost when two come close together: first the oldest one never read, then the oldest
+// failed one. Only videos of the last 3 days (and always the newest), so old videos are not read afterwards.
+export const READ_WINDOW = 3 * 86400000;
+async function nextVideo(db, videos, now) {
+  const failed = [];
+  for (const [i, video] of [...videos.entries()].reverse()) {
+    if (i > 0 && !(video.publishedTs >= now - READ_WINDOW)) continue;
+    const row = await db.prepare('SELECT transcript_status FROM hugo_digest WHERE video_id = ?').bind(video.videoId).first();
+    if (!row) return video;
+    if (row.transcript_status === 'error') failed.push(video);
   }
-  return null;
+  return failed[0] ?? null;
 }
 
 export const HUGO_PROMPT = `You are extracting a structured summary from this French-language crypto YouTube video by "Hugo". Base everything ONLY on what he actually says and shows in the video: no outside knowledge, no speculation. Leave out sponsor messages, product promotions and requests to subscribe.
@@ -36,11 +49,11 @@ export async function checkHugoDigest(env, normalizeEvidence) {
   try {
     const feed = await fetch(`https://www.youtube.com/feeds/videos.xml?channel_id=${HUGO_CHANNEL_ID}`);
     if (!feed.ok) throw new Error('YouTube RSS ' + feed.status);
-    const video = latestLongVideo(await feed.text());
-    if (!video) return { ok: true, skipped: true, reason: 'no long video in the feed' };
-    // Read before calling Gemini: if the table is missing, this throws and no Gemini call is made.
-    const existing = await env.DB.prepare('SELECT transcript_status FROM hugo_digest WHERE video_id = ?').bind(video.videoId).first();
-    if (existing && existing.transcript_status !== 'error') return { ok: true, skipped: true, reason: 'already processed', video };
+    const videos = longVideos(await feed.text());
+    if (!videos.length) return { ok: true, skipped: true, reason: 'no long video in the feed' };
+    // Reads the table before calling Gemini: if it is missing, this throws and no Gemini call is made.
+    const video = await nextVideo(env.DB, videos, Date.now());
+    if (!video) return { ok: true, skipped: true, reason: 'already processed' };
 
     let summary = null, status = 'error', error = null;
     try {
